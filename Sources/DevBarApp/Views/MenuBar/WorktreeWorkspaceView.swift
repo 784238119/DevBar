@@ -25,13 +25,13 @@ struct WorktreeWorkspaceView: View {
                 targetList
             }
             if showsConfiguration, let target {
-                WorktreeServiceSettings(workspace: workspace, target: target) { id, value in
+                Button("完成配置") { showsConfiguration = false }
+                    .padding(.leading, 16)
+                WorktreeServiceSettings(workspace: workspace, target: target, compact: true) { id, value in
                     _ = try await appState.applyConfigurationEvent(.setWorktreeOverride(
                         workspaceID: workspace.id, path: target.path, serviceID: id, value: value
                     ))
                 }
-                Button("完成配置") { showsConfiguration = false }
-                    .padding(.leading, 16)
             } else {
                 serviceCard
             }

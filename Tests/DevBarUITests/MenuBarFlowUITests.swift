@@ -197,18 +197,9 @@ final class MenuBarFlowUITests: XCTestCase {
         let noPorts = app.checkBoxes["无监听端口"]
         XCTAssertTrue(noPorts.waitForExistence(timeout: 3))
         noPorts.click()
-        let menuScroll = app.scrollViews["menu.services.scroll"]
-        let save = app.buttons["保存配置"]
-        if !save.isHittable {
-            menuScroll.scroll(byDeltaX: 0, deltaY: -400)
-        }
-        save.click()
+        app.buttons["保存配置"].click()
         XCTAssertTrue(app.staticTexts["配置已保存。"].waitForExistence(timeout: 3))
-        let done = app.buttons["完成配置"]
-        if !done.isHittable {
-            menuScroll.scroll(byDeltaX: 0, deltaY: -400)
-        }
-        done.click()
+        app.buttons["完成配置"].click()
         let start = app.buttons["启动 Web"]
         XCTAssertTrue(start.waitForExistence(timeout: 3))
         start.click()

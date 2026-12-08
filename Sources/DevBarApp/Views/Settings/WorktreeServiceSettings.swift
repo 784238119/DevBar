@@ -325,14 +325,16 @@ struct WorktreeServiceSettings: View {
     let workspace: WorkspaceConfig
     let target: WorktreeTarget?
     let serviceID: UUID?
+    let compact: Bool
     let save: (UUID, WorktreeServiceOverride?) async throws -> Void
     @State private var selectedID: UUID?
 
-    init(workspace: WorkspaceConfig, target: WorktreeTarget?, serviceID: UUID? = nil,
+    init(workspace: WorkspaceConfig, target: WorktreeTarget?, serviceID: UUID? = nil, compact: Bool = false,
          save: @escaping (UUID, WorktreeServiceOverride?) async throws -> Void) {
         self.workspace = workspace
         self.target = target
         self.serviceID = serviceID
+        self.compact = compact
         self.save = save
     }
 
@@ -354,7 +356,7 @@ struct WorktreeServiceSettings: View {
                     ?? workspace.worktreeRules?[service.id.uuidString]
                 WorktreeServiceForm(service: service,
                                     value: configured ?? workspace.worktreeRules?[service.id.uuidString],
-                                    canReset: configured != nil, save: save)
+                                    canReset: configured != nil, compact: compact, save: save)
                     .id(service.id)
             } else {
                 Text("请先为工作区添加服务。")
@@ -373,6 +375,7 @@ private struct WorktreeServiceForm: View {
 
     let service: ServiceConfig
     let canReset: Bool
+    let compact: Bool
     let save: (UUID, WorktreeServiceOverride?) async throws -> Void
     @State private var ports: String
     @State private var noPorts: Bool
@@ -387,10 +390,11 @@ private struct WorktreeServiceForm: View {
     @State private var portVariable: String
     @State private var automaticPort: Bool
 
-    init(service: ServiceConfig, value: WorktreeServiceOverride?, canReset: Bool,
+    init(service: ServiceConfig, value: WorktreeServiceOverride?, canReset: Bool, compact: Bool,
          save: @escaping (UUID, WorktreeServiceOverride?) async throws -> Void) {
         self.service = service
         self.canReset = canReset
+        self.compact = compact
         self.save = save
         let basePorts = service.listeningPorts ?? []
         _ports = State(initialValue: (value?.ports ?? basePorts).map(String.init).joined(separator: ", "))
@@ -418,6 +422,10 @@ private struct WorktreeServiceForm: View {
 
     var body: some View {
         Form {
+            if compact {
+                actions
+                if let notice { Text(notice).font(.caption) }
+            }
             Toggle("无监听端口", isOn: $noPorts)
             if !noPorts {
                 TextField(automaticPort ? "首选端口" : "TCP 端口（逗号分隔）", text: $ports)
@@ -437,23 +445,29 @@ private struct WorktreeServiceForm: View {
                 Text("环境变量覆盖，每行填写 KEY=VALUE。").font(.caption).foregroundStyle(.secondary)
                 TextEditor(text: $environment).font(.system(.body, design: .monospaced)).frame(height: 70)
             }
-            if let notice { Text(notice).font(.caption) }
-            HStack {
-                if canReset {
-                    Button("移除当前配置") {
-                        Task {
-                            do { try await save(service.id, nil) }
-                            catch { notice = error.localizedDescription }
-                        }
-                    }
-                }
-                Spacer()
-                Button("保存配置") { Task { await commit() } }
-                    .buttonStyle(.borderedProminent)
+            if !compact {
+                if let notice { Text(notice).font(.caption) }
+                actions
             }
-            .disabled(saving)
         }
         .textFieldStyle(.roundedBorder)
+    }
+
+    private var actions: some View {
+        HStack {
+            if canReset {
+                Button("移除当前配置") {
+                    Task {
+                        do { try await save(service.id, nil) }
+                        catch { notice = error.localizedDescription }
+                    }
+                }
+            }
+            Spacer()
+            Button("保存配置") { Task { await commit() } }
+                .buttonStyle(.borderedProminent)
+        }
+        .disabled(saving)
     }
 
     private func commit() async {
