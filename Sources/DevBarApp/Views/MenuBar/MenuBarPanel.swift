@@ -74,6 +74,7 @@ struct MenuBarPanel: View {
                     }
             }
             .scrollIndicators(.hidden)
+            .accessibilityIdentifier("menu.services.scroll")
             .frame(height: min(scrollContentHeight, maximumScrollHeight))
             .onPreferenceChange(ScrollContentHeightPreferenceKey.self) { height in
                 scrollContentHeight = max(height, 1)
