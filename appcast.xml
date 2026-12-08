@@ -6,6 +6,16 @@
         <description>DevBar stable updates</description>
         <language>zh-CN</language>
         <item>
+            <title>0.2.20</title>
+            <pubDate>Tue, 08 Dec 2026 09:29:26 +0000</pubDate>
+            <link>https://github.com/784238119/DevBar/releases/tag/v0.2.20</link>
+            <sparkle:version>20</sparkle:version>
+            <sparkle:shortVersionString>0.2.20</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/784238119/DevBar/releases/download/v0.2.20/DevBar-0.2.20-macos-arm64.dmg" length="9607686" type="application/octet-stream" sparkle:edSignature="Z9NMH0BNEtb2gM8okltk83BI3SKxHW04jz+HTPsTyKMg4ezj4D+jGuFNhMhTGHG+veeTo/0u2aghPQf3mpGoAA=="/>
+        </item>
+        <item>
             <title>0.2.19</title>
             <pubDate>Tue, 08 Dec 2026 07:31:31 +0000</pubDate>
             <link>https://github.com/784238119/DevBar/releases/tag/v0.2.19</link>
@@ -24,16 +34,6 @@
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <enclosure url="https://github.com/784238119/DevBar/releases/download/v0.2.18/DevBar-0.2.18-macos-arm64.dmg" length="8849359" type="application/octet-stream" sparkle:edSignature="X1C03jKwdKDnF9EaKne/cJAOEr0ZzDO4hiZ9/Tnco+q5Uknz76sqdDNhP5cSfRNot41R64BbFeXoPtA4Vt8aAg=="/>
-        </item>
-        <item>
-            <title>0.2.17</title>
-            <pubDate>Wed, 23 Sep 2026 10:00:50 +0000</pubDate>
-            <link>https://github.com/784238119/DevBar/releases/tag/v0.2.17</link>
-            <sparkle:version>17</sparkle:version>
-            <sparkle:shortVersionString>0.2.17</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/784238119/DevBar/releases/download/v0.2.17/DevBar-0.2.17-macos-arm64.dmg" length="8846813" type="application/octet-stream" sparkle:edSignature="XG1rg14A1xneeBCaebkLR8GgeaCNjYeXmV4USZnXXGgJdvW4QWTLghdtcjsdjNZO2AAko58GoD98yRKOBqfoCg=="/>
         </item>
     </channel>
 </rss>
