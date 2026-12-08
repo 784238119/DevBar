@@ -463,6 +463,13 @@ final class SettingsBehaviorTests: XCTestCase {
                     result.workspaces[index].worktreeRules = rules
                 }
             }
+        case let .removeWorktree(workspaceID, path):
+            if let index = result.workspaces.firstIndex(where: { $0.id == workspaceID }) {
+                result.workspaces[index].worktreeOverrides?[path] = nil
+                if result.workspaces[index].worktreeOverrides?.isEmpty == true {
+                    result.workspaces[index].worktreeOverrides = nil
+                }
+            }
         }
         return result
     }

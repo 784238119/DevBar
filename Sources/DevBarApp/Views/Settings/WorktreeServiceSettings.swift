@@ -9,6 +9,7 @@ struct WorktreeSettingsPane: View {
     @State private var targets: [WorktreeTarget] = []
     @State private var selectedPath: String?
     @State private var editor: Editor?
+    @State private var portStart: PortStartRequest?
     @State private var message: String?
     @State private var working = false
 
@@ -16,6 +17,12 @@ struct WorktreeSettingsPane: View {
         let id = UUID()
         let target: WorktreeTarget?
         let serviceID: UUID?
+    }
+
+    private struct PortStartRequest: Identifiable {
+        let id = UUID()
+        let service: ServiceConfig
+        let target: WorktreeTarget
     }
 
     private var selected: WorktreeTarget? {
@@ -79,6 +86,16 @@ struct WorktreeSettingsPane: View {
                     .padding([.trailing, .bottom], 16)
             }
         }
+        .sheet(item: $portStart) { request in
+            let ruleVariable = workspace.worktreeRule(for: request.service.id, at: request.target.path)?
+                .portEnvironmentVariable
+            SpecifiedPortStartSheet(
+                service: request.service,
+                portEnvironmentVariable: ruleVariable ?? request.service.effectivePortEnvironmentVariable
+            ) { port in
+                start(request.target, serviceID: request.service.id, port: port)
+            }
+        }
     }
 
     private func refresh() async {
@@ -117,7 +134,6 @@ struct WorktreeSettingsPane: View {
         let services = workspace.services
         let batch = services.filter(\.includeInStartAll)
         let canStart = target.available && batch.contains { !isActive($0, at: target) }
-            && batch.allSatisfy { hasRule($0, at: target) || isActive($0, at: target) }
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Image(systemName: "folder").font(.system(size: 28)).foregroundStyle(DevBarTheme.accentMiddle)
@@ -156,9 +172,8 @@ struct WorktreeSettingsPane: View {
             } else if !target.available {
                 Label("运行目录已不可用", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
             } else if !services.isEmpty, !target.isDefault {
-                let needsRule = services.contains { !hasRule($0, at: target) }
-                Label(needsRule ? "为需要设置的服务补充启动规则" : "以下为此目录的运行配置",
-                      systemImage: needsRule ? "exclamationmark.circle" : "checkmark.circle")
+                Label("未覆盖的服务继承主工作区配置",
+                      systemImage: "checkmark.circle")
                     .foregroundStyle(DevBarTheme.textSecondary)
                     .font(.callout)
             }
@@ -203,7 +218,7 @@ struct WorktreeSettingsPane: View {
         let override = workspace.worktreeOverrides?[target.path]?[service.id.uuidString]
         let rule = workspace.worktreeRule(for: service.id, at: target.path)
         let actualPorts = appState.listeningPorts(for: id)
-        let expectedPorts = target.isDefault ? service.listeningPorts : rule?.ports
+        let expectedPorts = target.isDefault ? service.listeningPorts : rule?.ports ?? service.listeningPorts
         let ports = (actualPorts ?? expectedPorts)?.map(String.init).joined(separator: ", ") ?? ""
         return tableLine {
             HStack(spacing: 8) {
@@ -215,7 +230,7 @@ struct WorktreeSettingsPane: View {
                 Text(service.name).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(target.isDefault ? "服务设置" : override != nil ? "目录覆盖" : rule != nil ? "继承项目规则" : "—")
+            Text(target.isDefault ? "服务设置" : override != nil ? "目录覆盖" : rule != nil ? "继承项目规则" : "继承服务设置")
                 .foregroundStyle(.secondary).frame(width: 88, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
                 Text(ports.isEmpty ? "—" : ports).monospacedDigit().lineLimit(1)
@@ -229,8 +244,12 @@ struct WorktreeSettingsPane: View {
                 Menu {
                     if isActive(service, at: target) {
                         Button("停止") { perform { await appState.stop(serviceID: id) } }
-                    } else if target.available && hasRule(service, at: target) {
+                    } else if target.available {
                         Button("启动") { start(target, serviceID: service.id) }.disabled(working)
+                        Button("指定端口启动…") {
+                            portStart = PortStartRequest(service: service, target: target)
+                        }
+                        .disabled(working)
                     }
                     if target.isDefault || appState.knownWorktreeLogPaths[id] != nil || override != nil {
                         Button("查看日志") { openLogs(id) }
@@ -265,10 +284,6 @@ struct WorktreeSettingsPane: View {
         AppState.instanceID(service.id, workspace: workspace, path: target.path)
     }
 
-    private func hasRule(_ service: ServiceConfig, at target: WorktreeTarget) -> Bool {
-        target.isDefault || workspace.worktreeRule(for: service.id, at: target.path) != nil
-    }
-
     private func isActive(_ service: ServiceConfig, at target: WorktreeTarget) -> Bool {
         switch appState.serviceStates[instance(service, at: target)] ?? .stopped {
         case .stopped, .failed: false
@@ -280,7 +295,6 @@ struct WorktreeSettingsPane: View {
         if workspace.services.contains(where: { isActive($0, at: target) }) { return ("运行中", .green) }
         if !target.available { return ("不可用", .secondary) }
         if workspace.services.isEmpty { return ("无服务", .secondary) }
-        if workspace.services.contains(where: { !hasRule($0, at: target) }) { return ("需要设置", .orange) }
         return ("可启动", DevBarTheme.accentMiddle)
     }
 
@@ -292,17 +306,31 @@ struct WorktreeSettingsPane: View {
         case .unready: ("等待就绪", .orange)
         case .failed: ("异常", .red)
         case .stopped where !target.available: ("不可用", .secondary)
-        case .stopped where hasRule(service, at: target): ("可启动", DevBarTheme.accentMiddle)
-        case .stopped: ("需要设置", .orange)
+        case .stopped: ("可启动", DevBarTheme.accentMiddle)
         }
     }
 
-    private func start(_ target: WorktreeTarget, serviceID: UUID? = nil) {
+    private func start(_ target: WorktreeTarget, serviceID: UUID? = nil, port: Int? = nil) {
         perform {
             if !target.isDefault {
-                try await appState.startWorktree(workspaceID: workspace.id, path: target.path, serviceID: serviceID)
+                try await appState.startWorktree(
+                    workspaceID: workspace.id,
+                    path: target.path,
+                    serviceID: serviceID,
+                    port: port
+                )
             } else if let serviceID {
-                if let error = await appState.start(serviceID: serviceID, workspaceID: workspace.id) { throw error }
+                let startError: WorktreeError?
+                if let port {
+                    startError = await appState.start(
+                        serviceID: serviceID,
+                        workspaceID: workspace.id,
+                        port: port
+                    )
+                } else {
+                    startError = await appState.start(serviceID: serviceID, workspaceID: workspace.id)
+                }
+                if let startError { throw startError }
             } else if let error = await appState.startAll(workspaceID: workspace.id) {
                 throw error
             }
@@ -354,9 +382,15 @@ struct WorktreeServiceSettings: View {
                 }
                 let configured = target.map { workspace.worktreeOverrides?[$0.path]?[service.id.uuidString] }
                     ?? workspace.worktreeRules?[service.id.uuidString]
+                let hasOverride = target.map {
+                    workspace.worktreeOverrides?[$0.path]?[service.id.uuidString] != nil
+                } ?? false
                 WorktreeServiceForm(service: service,
                                     value: configured ?? workspace.worktreeRules?[service.id.uuidString],
-                                    canReset: configured != nil, compact: compact, save: save)
+                                    canReset: target == nil
+                                        ? workspace.worktreeRules?[service.id.uuidString] != nil
+                                        : hasOverride,
+                                    compact: compact, save: save)
                     .id(service.id)
             } else {
                 Text("请先为工作区添加服务。")
@@ -399,7 +433,7 @@ private struct WorktreeServiceForm: View {
         let basePorts = service.listeningPorts ?? []
         _ports = State(initialValue: (value?.ports ?? basePorts).map(String.init).joined(separator: ", "))
         _noPorts = State(initialValue: value?.ports.isEmpty == true || (value == nil && service.listeningPorts == []))
-        _portVariable = State(initialValue: value?.portEnvironmentVariable ?? "PORT")
+        _portVariable = State(initialValue: value?.portEnvironmentVariable ?? service.effectivePortEnvironmentVariable)
         _automaticPort = State(initialValue: value?.portEnvironmentVariable != nil)
         _command = State(initialValue: value?.command ?? "")
         _directory = State(initialValue: value?.relativeDirectory ?? "")

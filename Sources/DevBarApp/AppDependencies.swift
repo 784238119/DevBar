@@ -18,21 +18,23 @@ struct AppDependencies {
         let logs = LogStore(paths: paths)
         let supervisor = ProcessSupervisor(logStore: logs)
         let shell = ShellEnvironmentProvider(zshPath: "/bin/zsh")
+        let deletionCoordinator = DeletionCoordinator(
+            paths: paths,
+            configurationStore: configurationStore
+        )
         let appState = AppState(
             configurationStore: configurationStore,
             supervisor: supervisor,
             shellEnvironment: shell,
-            logs: logs
+            logs: logs,
+            worktreeLogTrasher: deletionCoordinator
         )
         return AppDependencies(
             appState: appState,
             paths: paths,
             logStore: logs,
             mcpService: MCPServiceController(appState: appState, supervisor: supervisor, logStore: logs),
-            deletionCoordinator: DeletionCoordinator(
-                paths: paths,
-                configurationStore: configurationStore
-            ),
+            deletionCoordinator: deletionCoordinator,
             logWindowSelection: LogWindowSelection()
         )
     }
@@ -45,20 +47,22 @@ struct AppDependencies {
         let logs = LogStore(paths: paths)
         let supervisor = UITestProcessSupervisor()
         let shell = StaticShellEnvironment()
+        let deletionCoordinator = DeletionCoordinator(
+            paths: paths,
+            configurationStore: configurationStore
+        )
         return AppDependencies(
             appState: AppState(
                 configurationStore: configurationStore,
                 supervisor: supervisor,
                 shellEnvironment: shell,
-                logs: logs
+                logs: logs,
+                worktreeLogTrasher: deletionCoordinator
             ),
             paths: paths,
             logStore: logs,
             mcpService: nil,
-            deletionCoordinator: DeletionCoordinator(
-                paths: paths,
-                configurationStore: configurationStore
-            ),
+            deletionCoordinator: deletionCoordinator,
             logWindowSelection: LogWindowSelection()
         )
     }

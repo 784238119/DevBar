@@ -12,6 +12,7 @@ struct WorktreeWorkspaceView: View {
     @State private var selectedPath: String?
     @State private var error: String?
     @State private var showsConfiguration = false
+    @State private var portStartService: ServiceConfig?
 
     private var target: WorktreeTarget? {
         guard let selectedPath else { return targets.first }
@@ -47,6 +48,17 @@ struct WorktreeWorkspaceView: View {
             }
         }
         .onChange(of: selectedPath) { error = nil }
+        .sheet(item: $portStartService) { service in
+            SpecifiedPortStartSheet(
+                service: service,
+                portEnvironmentVariable: (
+                    workspace.worktreeRule(for: service.id, at: path ?? "")?.portEnvironmentVariable
+                        ?? service.effectivePortEnvironmentVariable
+                )
+            ) { port in
+                await start(service.id, at: path, port: port)
+            }
+        }
     }
 
     private var targetList: some View {
@@ -55,9 +67,6 @@ struct WorktreeWorkspaceView: View {
             ForEach(targets) { entry in
                 let active = hasRunningServices(at: entry)
                 let canStart = workspace.services.contains(where: \.includeInStartAll)
-                    && workspace.services.filter(\.includeInStartAll).allSatisfy {
-                        entry.isDefault || workspace.worktreeRule(for: $0.id, at: entry.path) != nil
-                    }
                 HStack(spacing: 8) {
                     Button {
                         selectedPath = entry.path
@@ -121,6 +130,9 @@ struct WorktreeWorkspaceView: View {
             startAll: startAction,
             stopAll: stopAction,
             restartService: restartAction,
+            startWithPort: target?.available == true ? { serviceID in
+                portStartService = workspace.services.first { id($0, path) == serviceID }
+            } : nil,
             allowsStart: path == nil || target?.available == true,
             disabledLogs: disabledLogs
         )
@@ -172,12 +184,29 @@ struct WorktreeWorkspaceView: View {
         }
     }
 
-    private func start(_ serviceID: UUID?, at path: String?) async {
+    private func start(_ serviceID: UUID?, at path: String?, port: Int? = nil) async {
         error = nil
         do {
-            if let path { try await appState.startWorktree(workspaceID: workspace.id, path: path, serviceID: serviceID) }
+            if let path {
+                try await appState.startWorktree(
+                    workspaceID: workspace.id,
+                    path: path,
+                    serviceID: serviceID,
+                    port: port
+                )
+            }
             else if let serviceID {
-                if let error = await appState.start(serviceID: serviceID, workspaceID: workspace.id) { throw error }
+                let startError: WorktreeError?
+                if let port {
+                    startError = await appState.start(
+                        serviceID: serviceID,
+                        workspaceID: workspace.id,
+                        port: port
+                    )
+                } else {
+                    startError = await appState.start(serviceID: serviceID, workspaceID: workspace.id)
+                }
+                if let startError { throw startError }
             } else if let error = await appState.startAll(workspaceID: workspace.id) {
                 throw error
             }
@@ -201,5 +230,69 @@ struct WorktreeWorkspaceView: View {
                 self.error = error.localizedDescription
             }
         }
+    }
+}
+
+struct SpecifiedPortStartSheet: View {
+    let service: ServiceConfig
+    let portEnvironmentVariable: String
+    let start: @MainActor (Int) async -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var portText: String
+    @State private var isStarting = false
+
+    init(
+        service: ServiceConfig,
+        portEnvironmentVariable: String,
+        start: @escaping @MainActor (Int) async -> Void
+    ) {
+        self.service = service
+        self.portEnvironmentVariable = portEnvironmentVariable
+        self.start = start
+        _portText = State(initialValue: service.listeningPorts?.first.map(String.init) ?? "")
+    }
+
+    private var port: Int? {
+        guard let value = Int(portText), (1...65535).contains(value) else { return nil }
+        return value
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("指定端口启动")
+                    .font(.system(size: 20, weight: .bold))
+                Text("仅本次生效，不会修改 \(service.name) 的保存配置。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DevBarTheme.textSecondary)
+            }
+            TextField("端口（1–65535）", text: $portText)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("worktree.customPort")
+            Label("端口写入环境变量 \(portEnvironmentVariable)", systemImage: "terminal")
+                .font(.system(size: 11))
+                .foregroundStyle(DevBarTheme.textSecondary)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("启动") {
+                    guard let port else { return }
+                    isStarting = true
+                    Task {
+                        await start(port)
+                        isStarting = false
+                        dismiss()
+                    }
+                }
+                .buttonStyle(SettingsGradientButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(port == nil || isStarting)
+            }
+        }
+        .padding(22)
+        .frame(width: 390)
+        .background(DevBarTheme.background)
+        .interactiveDismissDisabled(isStarting)
     }
 }

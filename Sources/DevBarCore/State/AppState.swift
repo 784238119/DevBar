@@ -66,6 +66,7 @@ public enum AppAlertKind: Equatable, Sendable {
     case configurationRecovery
     case shellEnvironment
     case save
+    case worktreeCleanup
 }
 
 public struct AppAlert: Equatable, Sendable, Identifiable {
@@ -98,6 +99,7 @@ public enum ConfigurationEvent: Equatable, Sendable {
     case reorderWorkspaces([UUID])
     case updatePreferences(PreferencesConfig)
     case setWorktreeOverride(workspaceID: UUID, path: String?, serviceID: UUID, value: WorktreeServiceOverride?)
+    case removeWorktree(workspaceID: UUID, path: String)
 
     fileprivate func applying(to current: AppConfig) -> AppConfig? {
         var next = current
@@ -135,6 +137,10 @@ public enum ConfigurationEvent: Equatable, Sendable {
                 rules[serviceID.uuidString] = value
                 next.workspaces[index].worktreeRules = rules
             }
+        case let .removeWorktree(workspaceID, path):
+            guard let index = next.workspaces.firstIndex(where: { $0.id == workspaceID }),
+                  path != WorktreeTarget.canonical(next.workspaces[index].rootDirectory) else { return nil }
+            next.workspaces[index].removeWorktreeOverride(at: path)
         }
         return next
     }
@@ -210,6 +216,7 @@ public final class AppState {
     private let supervisor: any ProcessSupervising
     private let shellEnvironmentRefresher: any ShellEnvironmentRefreshing
     private let logs: any LogWarningProviding
+    private let worktreeLogTrasher: (any WorktreeLogTrashing)?
     private let resolveHealthPort: @Sendable (HealthCheckConfig) async -> Int?
     private var configurationWarning: AppAlert?
     // These references are created and replaced only on the main actor. They are kept
@@ -219,6 +226,7 @@ public final class AppState {
     @ObservationIgnored nonisolated(unsafe) private var eventSubscriptionTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var shellRefreshTask: Task<ShellRefreshOutcome, Never>?
     @ObservationIgnored nonisolated(unsafe) private var configurationEventTail: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var worktreeReconciliationTask: Task<Void, Never>?
     private var configurationEventGeneration: UInt64 = 0
     private var lastFailedConfigurationEventGeneration: UInt64?
     private var portClaims: [UUID: Set<Int>] = [:]
@@ -233,6 +241,9 @@ public final class AppState {
     private var stopAllGeneration: UInt64 = 0
     private var restartingWorktrees: [UUID: UUID] = [:]
     private var restartPorts: [UUID: Set<Int>] = [:]
+    private var startGateBusy = false
+    private var startGateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isReconcilingWorktrees = false
 
     public nonisolated static func instanceID(_ serviceID: UUID, workspace: WorkspaceConfig, path: String?) -> UUID {
         guard let path, path != WorktreeTarget.canonical(workspace.rootDirectory) else { return serviceID }
@@ -259,16 +270,32 @@ public final class AppState {
         }
     }
 
-    public func startWorktree(workspaceID: UUID, path: String, serviceID: UUID? = nil) async throws {
-        try await startServices(workspaceID: workspaceID, path: path, serviceID: serviceID)
+    public func startWorktree(
+        workspaceID: UUID,
+        path: String,
+        serviceID: UUID? = nil,
+        port: Int? = nil
+    ) async throws {
+        try await withStartSerialization {
+            try await self.startServices(
+                workspaceID: workspaceID,
+                path: path,
+                serviceID: serviceID,
+                launchPort: port
+            )
+        }
     }
 
     private func startServices(
         workspaceID: UUID, path: String?, serviceID: UUID?,
-        restarting: UUID? = nil, checkedHealth: (HealthCheckConfig, Int?)? = nil
+        restarting: UUID? = nil, checkedHealth: (HealthCheckConfig, Int?)? = nil,
+        launchPort: Int? = nil
     ) async throws {
         guard let initial = config.workspaces.first(where: { $0.id == workspaceID }) else {
             throw WorktreeError.invalid("工作区已不可用。")
+        }
+        if launchPort != nil, serviceID == nil {
+            throw WorktreeError.invalid("指定端口启动需要选择一个服务。")
         }
         let linked = path.map { $0 != WorktreeTarget.canonical(initial.rootDirectory) } ?? false
         let selected = initial.services.filter { service in
@@ -313,23 +340,36 @@ public final class AppState {
                 throw WorktreeError.invalid("运行目录已不可用，请刷新后重试。")
             }
         }
+        try validateMutualExclusionSelection(selected)
 
         let services = workspace.services.filter { service in
             guard let id = tickets[service.id], pendingStarts[id]?.token == token else { return false }
             return serviceID != nil || service.includeInStartAll
         }
+        let targetInstances = Set(tickets.values)
+        let groupConflicts = mutualExclusionConflicts(
+            for: services,
+            in: workspace,
+            excluding: targetInstances
+        )
+        let groupConflictPorts = Set(groupConflicts.flatMap { portClaims[$0] ?? [] })
+            .union(groupConflicts.flatMap { restartPorts[$0] ?? [] })
         var healthPorts: [UUID: Int] = [:]
         for service in services {
             guard let id = tickets[service.id], pendingStarts[id]?.token == token else { continue }
             if let path, linked {
-                guard let health = workspace.worktreeRule(for: service.id, at: path)?.healthCheck else { continue }
+                let health = resolvedWorktreeHealth(for: service, in: workspace, at: path)
                 if let checkedHealth, checkedHealth.0 == health {
                     healthPorts[service.id] = checkedHealth.1
                 } else {
                     healthPorts[service.id] = await resolveHealthPort(health)
                 }
             } else if service.listeningPorts == nil {
-                healthPorts[service.id] = await resolveHealthPort(service.healthCheck)
+                if let launchPort {
+                    healthPorts[service.id] = launchPort
+                } else {
+                    healthPorts[service.id] = await resolveHealthPort(service.healthCheck)
+                }
             }
         }
         try Task.checkCancellation()
@@ -342,18 +382,20 @@ public final class AppState {
         }
 
         let restartedID = restarting == nil ? nil : serviceID.flatMap { tickets[$0] }
-        var claimed = claimedPorts(excluding: restartedID)
+        var claimed = claimedPorts(excluding: restartedID).subtracting(groupConflictPorts)
         var declaredPorts = Set(declaredPortOwners.flatMap { portClaims[$0] ?? [] })
             .union(restartPorts.values.flatMap { $0 })
+            .subtracting(groupConflictPorts)
         var launches: [(ServiceConfig, Set<Int>)] = []
         var issues: [String] = []
         let fixedWorktreePorts: Set<Int>
         if let path, linked {
             fixedWorktreePorts = Set(services.flatMap { service -> [Int] in
                 guard let id = tickets[service.id], pendingStarts[id]?.token == token,
-                      let rule = workspace.worktreeRule(for: service.id, at: path),
-                      rule.portEnvironmentVariable == nil else { return [] }
-                return rule.ports
+                      resolvedWorktreePortEnvironmentVariable(for: service, in: workspace, at: path) == nil else {
+                    return []
+                }
+                return resolvedWorktreePorts(for: service, in: workspace, at: path)
             })
         } else {
             fixedWorktreePorts = []
@@ -364,34 +406,36 @@ public final class AppState {
                 if let path, linked {
                     let launch = try prepareWorktreeService(service, id: id, workspace: workspace, path: path,
                                                             healthPort: healthPorts[service.id], claimed: claimed,
-                                                            fixedBatchPorts: fixedWorktreePorts)
+                                                            ownPorts: groupConflictPorts,
+                                                            fixedBatchPorts: fixedWorktreePorts,
+                                                            launchPort: launchPort)
                     claimed.formUnion(launch.1)
                     launches.append(launch)
                 } else {
-                    let ports = Set(service.listeningPorts ?? healthPorts[service.id].map { [$0] } ?? [])
-                    guard ports.allSatisfy({ (1...65535).contains($0) }) else {
-                        throw WorktreeError.invalid("监听端口需在 1 到 65535 之间。")
+                    let launch = try prepareDefaultService(
+                        service,
+                        healthPort: healthPorts[service.id],
+                        claimed: claimed,
+                        declaredPorts: declaredPorts,
+                        ownPorts: groupConflictPorts,
+                        launchPort: launchPort
+                    )
+                    claimed.formUnion(launch.1)
+                    if service.listeningPorts != nil || launchPort != nil {
+                        declaredPorts.formUnion(launch.1)
                     }
-                    let occupied = service.listeningPorts == nil ? declaredPorts : claimed
-                    let conflicts = ports.intersection(occupied)
-                    guard conflicts.isEmpty else {
-                        throw WorktreeError.invalid("端口 \(conflicts.sorted().map(String.init).joined(separator: ", ")) 已由 DevBar 中的其他实例使用。")
-                    }
-                    if service.listeningPorts != nil {
-                        let occupied = ports.sorted().filter { !WorktreeTarget.portIsFree($0) }
-                        guard occupied.isEmpty else {
-                            throw WorktreeError.invalid("端口已占用 \(occupied.map(String.init).joined(separator: ", "))。")
-                        }
-                    }
-                    claimed.formUnion(ports)
-                    if service.listeningPorts != nil { declaredPorts.formUnion(ports) }
-                    launches.append((service, ports))
+                    launches.append(launch)
                 }
             } catch {
                 issues.append("\(service.name)：\(error.localizedDescription)")
             }
         }
         guard issues.isEmpty else { throw WorktreeError.invalid(issues.joined(separator: "\n")) }
+        try await switchMutualExclusionGroups(
+            for: services,
+            in: workspace,
+            excluding: targetInstances
+        )
         for (service, ports) in launches {
             portClaims[service.id] = ports
             if let path, linked { worktreeInstancePaths[service.id] = path }
@@ -411,6 +455,16 @@ public final class AppState {
     }
 
     public func restartWorktree(workspaceID: UUID, path: String, serviceID: UUID) async throws {
+        try await withStartSerialization {
+            try await self.restartWorktreeUnserialized(
+                workspaceID: workspaceID,
+                path: path,
+                serviceID: serviceID
+            )
+        }
+    }
+
+    private func restartWorktreeUnserialized(workspaceID: UUID, path: String, serviceID: UUID) async throws {
         guard let workspace = config.workspaces.first(where: { $0.id == workspaceID }) else {
             throw WorktreeError.invalid("工作区已不可用。")
         }
@@ -430,12 +484,12 @@ public final class AppState {
         guard lastFailedConfigurationEventGeneration != generation, canStartServices(),
               let latest = config.workspaces.first(where: { $0.id == workspaceID }),
               latest.rootDirectory == workspace.rootDirectory, path != WorktreeTarget.canonical(latest.rootDirectory),
-              let service = latest.services.first(where: { $0.id == serviceID }),
-              let value = latest.worktreeRule(for: serviceID, at: path) else {
+              let service = latest.services.first(where: { $0.id == serviceID }) else {
             throw WorktreeError.invalid("Worktree 服务已不可用。")
         }
         try await requireWorktree(path, in: latest)
-        let healthPort = await resolveHealthPort(value.healthCheck)
+        let health = resolvedWorktreeHealth(for: service, in: latest, at: path)
+        let healthPort = await resolveHealthPort(health)
         try requireRestart(token, instanceID: id)
         guard generation == configurationEventGeneration, canStartServices() else {
             throw WorktreeError.invalid("配置有变化，请刷新后重试。")
@@ -460,7 +514,7 @@ public final class AppState {
             throw WorktreeError.invalid("旧进程停止失败。")
         }
         try await startServices(workspaceID: workspaceID, path: path, serviceID: serviceID,
-                                restarting: token, checkedHealth: (value.healthCheck, healthPort))
+                                restarting: token, checkedHealth: (health, healthPort))
     }
 
     private func requireWorktree(_ path: String, in workspace: WorkspaceConfig) async throws {
@@ -472,20 +526,47 @@ public final class AppState {
 
     private func prepareWorktreeService(
         _ service: ServiceConfig, id: UUID, workspace: WorkspaceConfig, path: String,
-        healthPort: Int?, claimed: Set<Int>, ownPorts: Set<Int> = [], fixedBatchPorts: Set<Int> = []
+        healthPort: Int?, claimed: Set<Int>, ownPorts: Set<Int> = [], fixedBatchPorts: Set<Int> = [],
+        launchPort: Int? = nil
     ) throws -> (ServiceConfig, Set<Int>) {
-        guard let value = workspace.worktreeRule(for: service.id, at: path) else {
-            throw WorktreeError.invalid("请先配置此 Worktree 服务的端口和健康检查。")
+        let value = workspace.worktreeRule(for: service.id, at: path)
+        let inheritedPorts = service.listeningPorts ?? healthPort.map { [$0] } ?? []
+        var ports = Set(value?.ports ?? inheritedPorts)
+        var health = value?.healthCheck ?? service.healthCheck
+        var environment = value?.environment ?? []
+        if let launchPort {
+            guard (1...65535).contains(launchPort) else {
+                throw WorktreeError.invalid("指定端口需在 1 到 65535 之间。")
+            }
+            let variable = value?.portEnvironmentVariable?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? service.effectivePortEnvironmentVariable
+            guard variable.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil else {
+                throw WorktreeError.invalid("请为指定端口配置有效的环境变量名。")
+            }
+            ports = [launchPort]
+            health = replacingLocalPort(in: health, with: launchPort) ?? health
+            environment.removeAll { $0.key == variable }
+            environment.append(EnvironmentEntry(key: variable, value: String(launchPort)))
+            return try makeWorktreeLaunch(
+                service: service,
+                id: id,
+                workspace: workspace,
+                path: path,
+                value: value,
+                command: value?.command ?? service.command,
+                environment: environment,
+                health: health,
+                ports: ports,
+                claimed: claimed,
+                ownPorts: ownPorts
+            )
         }
-        var ports = Set(value.ports)
         guard ports.allSatisfy({ (1...65535).contains($0) }),
               healthPort.map(ports.contains) ?? true else {
             throw WorktreeError.invalid("健康检查的本地端口必须包含在声明的端口中。")
         }
-        var environment = value.environment
-        var health = value.healthCheck
-        if let variable = value.portEnvironmentVariable {
-            guard let preferred = value.ports.first, value.ports.count == 1,
+        if let variable = value?.portEnvironmentVariable {
+            guard let preferred = value?.ports.first, value?.ports.count == 1,
                   variable.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil else {
                 throw WorktreeError.invalid("自动分配需要一个端口及有效的环境变量名。")
             }
@@ -499,46 +580,284 @@ public final class AppState {
             environment.removeAll { $0.key == variable }
             environment.append(EnvironmentEntry(key: variable, value: String(selected)))
             if healthPort == preferred {
-                switch health {
-                case let .tcp(host, _): health = .tcp(host: host, port: selected)
-                case let .http(url):
-                    var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-                    components?.port = selected
-                    guard let updated = components?.url else { throw WorktreeError.invalid("健康检查地址无效。") }
-                    health = .http(updated)
-                case .none: break
-                }
+                health = replacingLocalPort(in: health, with: selected) ?? health
             }
         }
-        let conflicts = ports.sorted().filter { claimed.contains($0) || (!ownPorts.contains($0) && !WorktreeTarget.portIsFree($0)) }
+        return try makeWorktreeLaunch(
+            service: service,
+            id: id,
+            workspace: workspace,
+            path: path,
+            value: value,
+            command: value?.command ?? service.command,
+            environment: environment,
+            health: health,
+            ports: ports,
+            claimed: claimed,
+            ownPorts: ownPorts
+        )
+    }
+
+    private func makeWorktreeLaunch(
+        service: ServiceConfig,
+        id: UUID,
+        workspace: WorkspaceConfig,
+        path: String,
+        value: WorktreeServiceOverride?,
+        command: String,
+        environment: [EnvironmentEntry],
+        health: HealthCheckConfig,
+        ports: Set<Int>,
+        claimed: Set<Int>,
+        ownPorts: Set<Int>
+    ) throws -> (ServiceConfig, Set<Int>) {
+        let conflicts = ports.sorted().filter {
+            claimed.contains($0) || (!ownPorts.contains($0) && !WorktreeTarget.portIsFree($0))
+        }
         guard conflicts.isEmpty else {
             throw WorktreeError.invalid("端口已占用 \(conflicts.map(String.init).joined(separator: ", "))。")
         }
         let relative: String
-        if let override = value.relativeDirectory { relative = override }
-        else {
+        if let override = value?.relativeDirectory {
+            relative = override
+        } else {
             switch service.workingDirectory {
             case let .relative(directory):
                 relative = directory
             case let .absolute(directory):
                 let root = WorktreeTarget.canonical(workspace.rootDirectory)
                 let original = WorktreeTarget.canonical(directory)
-                if original == root { relative = "." }
-                else if original.hasPrefix(root + "/") { relative = String(original.dropFirst(root.count + 1)) }
-                else { throw WorktreeError.invalid("请填写 Worktree 内的相对工作目录。") }
+                if original == root {
+                    relative = "."
+                } else if original.hasPrefix(root + "/") {
+                    relative = String(original.dropFirst(root.count + 1))
+                } else {
+                    throw WorktreeError.invalid("请填写 Worktree 内的相对工作目录。")
+                }
             }
         }
         let directory = WorktreeTarget.canonical(URL(fileURLWithPath: path).appendingPathComponent(relative).path)
         guard !relative.isEmpty, !relative.hasPrefix("/"), !relative.split(separator: "/").contains(".."),
-              (directory == path || directory.hasPrefix(path + "/")), WorktreeTarget.directoryExists(directory) else {
+              directory == path || directory.hasPrefix(path + "/"),
+              WorktreeTarget.directoryExists(directory) else {
             throw WorktreeError.invalid("工作目录缺失或位于 Worktree 外：\(relative)")
         }
-        let instance = ServiceConfig(id: id, name: service.name, workingDirectory: .relative(relative),
-                                     command: value.command ?? service.command,
-                                     includeInStartAll: service.includeInStartAll,
-                                     environment: service.environment + environment,
-                                     healthCheck: health)
+        let instance = ServiceConfig(
+            id: id,
+            name: service.name,
+            workingDirectory: .relative(relative),
+            command: command,
+            includeInStartAll: service.includeInStartAll,
+            environment: service.environment + environment,
+            healthCheck: health,
+            listeningPorts: ports.sorted(),
+            mutualExclusionGroup: service.mutualExclusionGroup,
+            portEnvironmentVariable: service.portEnvironmentVariable
+        )
         return (instance, ports)
+    }
+
+    private func prepareDefaultService(
+        _ service: ServiceConfig,
+        healthPort: Int?,
+        claimed: Set<Int>,
+        declaredPorts: Set<Int>,
+        ownPorts: Set<Int>,
+        launchPort: Int?
+    ) throws -> (ServiceConfig, Set<Int>) {
+        guard let launchPort else {
+            let ports = Set(service.listeningPorts ?? healthPort.map { [$0] } ?? [])
+            guard ports.allSatisfy({ (1...65535).contains($0) }) else {
+                throw WorktreeError.invalid("监听端口需在 1 到 65535 之间。")
+            }
+            let occupied = service.listeningPorts == nil ? declaredPorts : claimed
+            let conflicts = ports.intersection(occupied)
+            guard conflicts.isEmpty else {
+                throw WorktreeError.invalid(
+                    "端口 \(conflicts.sorted().map(String.init).joined(separator: ", ")) 已由 DevBar 中的其他实例使用。"
+                )
+            }
+            if service.listeningPorts != nil {
+                let occupied = ports.sorted().filter {
+                    !ownPorts.contains($0) && !WorktreeTarget.portIsFree($0)
+                }
+                guard occupied.isEmpty else {
+                    throw WorktreeError.invalid("端口已占用 \(occupied.map(String.init).joined(separator: ", "))。")
+                }
+            }
+            return (service, ports)
+        }
+
+        guard (1...65535).contains(launchPort) else {
+            throw WorktreeError.invalid("指定端口需在 1 到 65535 之间。")
+        }
+        let variable = service.effectivePortEnvironmentVariable
+        guard variable.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil else {
+            throw WorktreeError.invalid("请为指定端口配置有效的环境变量名。")
+        }
+        let occupied = claimed.contains(launchPort)
+            || (!ownPorts.contains(launchPort) && !WorktreeTarget.portIsFree(launchPort))
+        guard !occupied else {
+            throw WorktreeError.invalid("端口已占用 \(launchPort)。")
+        }
+        var instance = service
+        instance.environment = service.environment.filter { $0.key != variable }
+            + [EnvironmentEntry(key: variable, value: String(launchPort))]
+        instance.healthCheck = replacingLocalPort(in: service.healthCheck, with: launchPort) ?? service.healthCheck
+        instance.listeningPorts = [launchPort]
+        return (instance, [launchPort])
+    }
+
+    private func replacingLocalPort(in health: HealthCheckConfig, with port: Int) -> HealthCheckConfig? {
+        switch health {
+        case .none:
+            return nil
+        case let .tcp(host, _):
+            guard WorktreeTarget.localPort(health) != nil else {
+                return nil
+            }
+            return .tcp(host: host, port: port)
+        case let .http(url):
+            guard WorktreeTarget.localPort(health) != nil else {
+                return nil
+            }
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.port = port
+            return components?.url.map { .http($0) }
+        }
+    }
+
+    private func resolvedWorktreeHealth(
+        for service: ServiceConfig,
+        in workspace: WorkspaceConfig,
+        at path: String
+    ) -> HealthCheckConfig {
+        workspace.worktreeRule(for: service.id, at: path)?.healthCheck ?? service.healthCheck
+    }
+
+    private func resolvedWorktreePorts(
+        for service: ServiceConfig,
+        in workspace: WorkspaceConfig,
+        at path: String
+    ) -> [Int] {
+        workspace.worktreeRule(for: service.id, at: path)?.ports ?? service.listeningPorts ?? []
+    }
+
+    private func resolvedWorktreePortEnvironmentVariable(
+        for service: ServiceConfig,
+        in workspace: WorkspaceConfig,
+        at path: String
+    ) -> String? {
+        workspace.worktreeRule(for: service.id, at: path)?.portEnvironmentVariable
+    }
+
+    private func validateMutualExclusionSelection(_ services: [ServiceConfig]) throws {
+        var grouped: [String: [String]] = [:]
+        for service in services {
+            guard let group = service.effectiveMutualExclusionGroup else { continue }
+            grouped[group, default: []].append(service.name)
+        }
+        for (group, members) in grouped where members.count > 1 {
+            throw WorktreeError.invalid(
+                "互斥组「\(group)」中的 \(members.joined(separator: "、")) 不能在同一批请求中同时启动。"
+            )
+        }
+    }
+
+    private func mutualExclusionConflicts(
+        for services: [ServiceConfig],
+        in workspace: WorkspaceConfig,
+        excluding excluded: Set<UUID>
+    ) -> Set<UUID> {
+        let groups = Set(services.compactMap(\.effectiveMutualExclusionGroup))
+        guard !groups.isEmpty else { return [] }
+        let candidatePaths = Set((workspace.worktreeOverrides ?? [:]).keys)
+            .union(worktreeInstancePaths.values)
+            .union(worktreeLogPaths.values)
+            .union([WorktreeTarget.canonical(workspace.rootDirectory)])
+        var conflicts = Set<UUID>()
+        for service in workspace.services {
+            guard let group = service.effectiveMutualExclusionGroup, groups.contains(group) else { continue }
+            for path in candidatePaths {
+                let id = Self.instanceID(service.id, workspace: workspace, path: path)
+                guard !excluded.contains(id) else { continue }
+                if isActive(serviceStates[id] ?? .stopped)
+                    || pendingStarts[id] != nil
+                    || portClaims[id] != nil
+                    || restartingWorktrees[id] != nil {
+                    conflicts.insert(id)
+                }
+            }
+        }
+        return conflicts
+    }
+
+    private func switchMutualExclusionGroups(
+        for services: [ServiceConfig],
+        in workspace: WorkspaceConfig,
+        excluding excluded: Set<UUID>
+    ) async throws {
+        let conflicts = mutualExclusionConflicts(for: services, in: workspace, excluding: excluded)
+        guard !conflicts.isEmpty else { return }
+        let previouslyActive = Set(conflicts.filter {
+            isActive(serviceStates[$0] ?? .stopped) || portClaims[$0] != nil
+        })
+        for id in conflicts {
+            cancelRestart(id)
+            cancelPendingStart(id)
+            await supervisor.stop(serviceID: id)
+        }
+        let timeout = config.preferences.sigintGraceSeconds + config.preferences.sigtermGraceSeconds + 10
+        let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
+        while conflicts.contains(where: {
+            isActive(serviceStates[$0] ?? .stopped) || portClaims[$0] != nil
+        }) {
+            guard ContinuousClock.now < deadline else {
+                throw WorktreeError.invalid("等待互斥组中的旧实例停止超时，本次启动已取消。")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        for id in conflicts where !isActive(serviceStates[id] ?? .stopped) {
+            releasePortClaim(id)
+            cancelRestart(id)
+            cancelPendingStart(id)
+        }
+        let failedToStop = previouslyActive.contains {
+            if case .failed = serviceStates[$0] ?? .stopped {
+                return true
+            }
+            return isActive(serviceStates[$0] ?? .stopped)
+        }
+        guard !failedToStop else {
+            throw WorktreeError.invalid("互斥组中的旧实例停止失败，本次启动已取消。")
+        }
+    }
+
+    private func withStartSerialization<T>(
+        _ operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        await acquireStartGate()
+        defer { releaseStartGate() }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    private func acquireStartGate() async {
+        if !startGateBusy {
+            startGateBusy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            startGateWaiters.append(continuation)
+        }
+    }
+
+    private func releaseStartGate() {
+        if startGateWaiters.isEmpty {
+            startGateBusy = false
+        } else {
+            startGateWaiters.removeFirst().resume()
+        }
     }
 
     private func claimedPorts(excluding id: UUID?) -> Set<Int> {
@@ -574,6 +893,7 @@ public final class AppState {
         shellEnvironment: any ShellEnvironmentProviding,
         shellEnvironmentRefresher: (any ShellEnvironmentRefreshing)? = nil,
         logs: any LogWarningProviding,
+        worktreeLogTrasher: (any WorktreeLogTrashing)? = nil,
         startsImmediately: Bool = true,
         resolveHealthPort: @escaping @Sendable (HealthCheckConfig) async -> Int? = { health in
             await Task.detached { WorktreeTarget.localPort(health) }.value
@@ -586,6 +906,7 @@ public final class AppState {
             ?? (supervisor as? any ShellEnvironmentRefreshing)
             ?? LegacyShellEnvironmentRefresher(provider: shellEnvironment)
         self.logs = logs
+        self.worktreeLogTrasher = worktreeLogTrasher
         self.resolveHealthPort = resolveHealthPort
         if startsImmediately {
             start()
@@ -598,6 +919,7 @@ public final class AppState {
         eventSubscriptionTask?.cancel()
         shellRefreshTask?.cancel()
         configurationEventTail?.cancel()
+        worktreeReconciliationTask?.cancel()
     }
 
     /// Starts the one-time configuration load, shell-cache warmup, and actor streams.
@@ -610,8 +932,16 @@ public final class AppState {
             await self?.loadInitialConfiguration()
             if self?.isConfigurationReady == true {
                 await self?.refreshShellEnvironment()
+                await self?.reconcileRemovedWorktrees()
             }
             await self?.refreshLogWarnings()
+        }
+        worktreeReconciliationTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+                await self?.reconcileRemovedWorktrees()
+            }
         }
     }
 
@@ -634,9 +964,21 @@ public final class AppState {
         await startDefault(workspaceID: workspaceID, serviceID: serviceID)
     }
 
-    private func startDefault(workspaceID: UUID, serviceID: UUID?) async -> WorktreeError? {
+    @discardableResult
+    public func start(serviceID: UUID, workspaceID: UUID, port: Int) async -> WorktreeError? {
+        await startDefault(workspaceID: workspaceID, serviceID: serviceID, launchPort: port)
+    }
+
+    private func startDefault(workspaceID: UUID, serviceID: UUID?, launchPort: Int? = nil) async -> WorktreeError? {
         do {
-            try await startServices(workspaceID: workspaceID, path: nil, serviceID: serviceID)
+            try await withStartSerialization {
+                try await self.startServices(
+                    workspaceID: workspaceID,
+                    path: nil,
+                    serviceID: serviceID,
+                    launchPort: launchPort
+                )
+            }
             return nil
         } catch let error as WorktreeError {
             return error
@@ -899,6 +1241,120 @@ public final class AppState {
             configurationWarning = warning
             alert = warning
         }
+    }
+
+    public func reconcileRemovedWorktrees() async {
+        guard isConfigurationReady, !isReconcilingWorktrees else { return }
+        isReconcilingWorktrees = true
+        defer { isReconcilingWorktrees = false }
+
+        for workspace in config.workspaces {
+            let snapshot = await WorktreeTarget.discoverSnapshot(workspace)
+            guard let linkedPaths = snapshot.currentLinkedPaths else { continue }
+            let defaultPath = WorktreeTarget.canonical(workspace.rootDirectory)
+            let removedPaths = knownWorktreePaths(in: workspace)
+                .subtracting(linkedPaths)
+                .filter { $0 != defaultPath }
+                .sorted()
+            for path in removedPaths {
+                guard !Task.isCancelled else { return }
+                do {
+                    try await withStartSerialization {
+                        try await self.cleanRemovedWorktree(workspaceID: workspace.id, path: path)
+                    }
+                } catch {
+                    showAlert(.worktreeCleanup, "Worktree 清理失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func knownWorktreePaths(in workspace: WorkspaceConfig) -> Set<String> {
+        var paths = Set((workspace.worktreeOverrides ?? [:]).keys)
+        for service in workspace.services {
+            for (instanceID, path) in worktreeInstancePaths
+            where instanceID == WorktreeTarget.instanceID(
+                workspaceID: workspace.id,
+                serviceID: service.id,
+                path: path
+            ) {
+                paths.insert(path)
+            }
+            for (instanceID, path) in worktreeLogPaths
+            where instanceID == WorktreeTarget.instanceID(
+                workspaceID: workspace.id,
+                serviceID: service.id,
+                path: path
+            ) {
+                paths.insert(path)
+            }
+        }
+        return paths
+    }
+
+    private func cleanRemovedWorktree(workspaceID: UUID, path: String) async throws {
+        guard let workspace = config.workspaces.first(where: { $0.id == workspaceID }) else { return }
+        let instanceIDs = workspace.services.map {
+            WorktreeTarget.instanceID(workspaceID: workspaceID, serviceID: $0.id, path: path)
+        }
+        let previouslyActive = Set(instanceIDs.filter {
+            isActive(serviceStates[$0] ?? .stopped) || portClaims[$0] != nil
+        })
+        for id in instanceIDs {
+            cancelRestart(id)
+            cancelPendingStart(id)
+            await supervisor.stop(serviceID: id)
+        }
+        let timeout = config.preferences.sigintGraceSeconds + config.preferences.sigtermGraceSeconds + 10
+        let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
+        while instanceIDs.contains(where: {
+            isActive(serviceStates[$0] ?? .stopped) || portClaims[$0] != nil
+        }) {
+            guard ContinuousClock.now < deadline else {
+                throw WorktreeError.invalid("等待已移除 Worktree 的服务停止超时，配置已保留。")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let failedToStop = previouslyActive.contains {
+            if case .failed = serviceStates[$0] ?? .stopped {
+                return true
+            }
+            return isActive(serviceStates[$0] ?? .stopped)
+        }
+        guard !failedToStop else {
+            throw WorktreeError.invalid("已移除 Worktree 的服务停止失败，配置已保留。")
+        }
+
+        var movedLogFolders = 0
+        do {
+            _ = try await applyConfigurationEvent(.removeWorktree(workspaceID: workspaceID, path: path)) { baseline, _ in
+                guard let trasher = self.worktreeLogTrasher else { return }
+                let latestWorkspace = baseline.workspaces.first(where: { $0.id == workspaceID })
+                movedLogFolders = try await trasher.trashWorktreeLogs(
+                    workspaceID: workspaceID,
+                    serviceIDs: latestWorkspace?.services.map(\.id) ?? [],
+                    path: path,
+                    configuration: baseline
+                )
+            }
+        } catch {
+            if movedLogFolders > 0 {
+                throw WorktreeError.invalid(
+                    "\(movedLogFolders) 个日志目录已移入废纸篓，但配置保存失败，可在废纸篓恢复。\(error.localizedDescription)"
+                )
+            }
+            throw error
+        }
+
+        for id in instanceIDs {
+            releasePortClaim(id)
+            serviceStates[id] = nil
+            serviceStartedAt[id] = nil
+            serviceProcessGroups[id] = nil
+            worktreeInstancePaths[id] = nil
+            worktreeLogPaths[id] = nil
+        }
+        await refreshLogWarnings()
     }
 
     private func subscribeToSupervisor() {

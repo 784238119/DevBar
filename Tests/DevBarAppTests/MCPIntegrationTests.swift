@@ -310,6 +310,75 @@ final class MCPIntegrationTests: XCTestCase {
         XCTAssertFalse(MCPRuntimeStateStore(defaults: defaults).wasRunning)
     }
 
+    func testStartServiceAcceptsOneTimePortAndRejectsOutOfRangePort() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DevBar-MCP-Port-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let port = try unusedLoopbackPort()
+        let service = ServiceConfig(
+            name: "Port Fixture",
+            workingDirectory: .relative("."),
+            command: "echo fixture",
+            healthCheck: .tcp(host: "127.0.0.1", port: 3000),
+            portEnvironmentVariable: "APP_PORT"
+        )
+        let workspace = WorkspaceConfig(
+            name: "MCP Port Fixture",
+            rootDirectory: root.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        let paths = AppPaths(applicationSupport: root)
+        let logs = LogStore(paths: paths)
+        let runner = FixtureRunner()
+        let supervisor = ProcessSupervisor(
+            runner: runner,
+            zshResolver: FixtureZshResolver(),
+            environmentProviderFactory: FixtureEnvironmentFactory(),
+            logStore: logs,
+            noneRunningDelay: .milliseconds(10)
+        )
+        let appState = AppState(
+            configurationStore: FixtureConfigStore(
+                config: AppConfig(workspaces: [workspace], preferences: .default)
+            ),
+            supervisor: supervisor,
+            shellEnvironment: FixtureShellEnvironment(),
+            shellEnvironmentRefresher: FixtureShellRefresher(),
+            logs: logs
+        )
+        let handler = MCPToolHandler(appState: appState, supervisor: supervisor, logStore: logs)
+        for _ in 0..<100 where !(appState.isConfigurationReady && appState.isShellEnvironmentReady) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let arguments: [String: Value] = [
+            "workspace_id": .string(workspace.id.uuidString),
+            "service_id": .string(service.id.uuidString)
+        ]
+
+        var invalidArguments = arguments
+        invalidArguments["port"] = .int(0)
+        let invalid = await handler.call(.init(name: "start_service", arguments: invalidArguments))
+        XCTAssertEqual(invalid.isError, true)
+        XCTAssertTrue(String(describing: invalid.content).contains("1 through 65535"))
+        let launchesBeforeValidCall = await runner.launchRequests()
+        XCTAssertTrue(launchesBeforeValidCall.isEmpty)
+
+        var validArguments = arguments
+        validArguments["port"] = .int(port)
+        let started = await handler.call(.init(name: "start_service", arguments: validArguments))
+        XCTAssertNotEqual(started.isError, true, "\(started.content)")
+        let launchRequests = await runner.launchRequests()
+        let launch = try XCTUnwrap(launchRequests.first)
+        XCTAssertEqual(launch.environment["APP_PORT"], String(port))
+        XCTAssertEqual(appState.listeningPorts(for: service.id), [port])
+        await appState.stopAll()
+    }
+
     func testHTTPAndStdioAuthenticationQueriesAndServiceControl() async throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("DevBar-MCP-\(UUID().uuidString)", isDirectory: true)
@@ -778,6 +847,7 @@ private struct FixtureEnvironmentFactory: ShellEnvironmentProvidingFactory {
 private actor FixtureRunner: RunnerControlling {
     private var launched: [UUID] = []
     private var stopped: [UUID] = []
+    private var requests: [RunnerLaunchRequest] = []
     private var streams: [UUID: AsyncStream<ServiceRuntimeEvent>.Continuation] = [:]
 
     var launchCount: Int { launched.count }
@@ -785,6 +855,7 @@ private actor FixtureRunner: RunnerControlling {
 
     func launch(_ request: RunnerLaunchRequest) -> AsyncStream<ServiceRuntimeEvent> {
         launched.append(request.runID)
+        requests.append(request)
         return AsyncStream { continuation in
             streams[request.runID] = continuation
             continuation.yield(.runner(.started(runID: request.runID, pid: 123, pgid: 123)))
@@ -796,6 +867,8 @@ private actor FixtureRunner: RunnerControlling {
         streams[runID]?.yield(.runner(.exited(runID: runID, code: 0, signal: nil)))
         streams[runID]?.finish()
     }
+
+    func launchRequests() -> [RunnerLaunchRequest] { requests }
 }
 
 private struct FixtureTokenStore: MCPTokenProviding {

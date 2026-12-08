@@ -46,11 +46,17 @@ public struct WorktreeTarget: Identifiable, Codable, Equatable, Sendable {
     }
 
     public static func discover(_ workspace: WorkspaceConfig) async -> [Self] {
+        await discoverSnapshot(workspace).targets
+    }
+
+    public static func discoverSnapshot(_ workspace: WorkspaceConfig) async -> WorktreeDiscoverySnapshot {
         await Task.detached(priority: .userInitiated) {
             let base = canonical(workspace.rootDirectory)
             var targets = [Self(path: base, label: "默认目录", available: directoryExists(base), isDefault: true)]
+            var currentLinkedPaths: Set<String>?
             if let result = git(["rev-parse", "--show-prefix"], at: base),
                let listing = git(["worktree", "list", "--porcelain", "-z"], at: base) {
+                currentLinkedPaths = []
                 let prefix = result.hasSuffix("\n") ? String(result.dropLast()) : result
                 for record in listing.components(separatedBy: "\0\0") {
                     let fields = record.split(separator: "\0")
@@ -60,6 +66,7 @@ public struct WorktreeTarget: Identifiable, Codable, Equatable, Sendable {
                     let checkoutRoot = canonical(checkout)
                     let path = canonical(URL(fileURLWithPath: checkout).appendingPathComponent(prefix).path)
                     guard path == checkoutRoot || path.hasPrefix(checkoutRoot + "/") else { continue }
+                    currentLinkedPaths?.insert(path)
                     let branch = fields.first { $0.hasPrefix("branch refs/heads/") }
                     let head = fields.first { $0.hasPrefix("HEAD ") }
                     let label = branch.map { String($0.dropFirst("branch refs/heads/".count)) }
@@ -75,7 +82,7 @@ public struct WorktreeTarget: Identifiable, Codable, Equatable, Sendable {
             let missing = (workspace.worktreeOverrides ?? [:]).keys.sorted()
                 .filter { path in !targets.contains { $0.path == path } }
             targets += missing.map(Self.unavailable)
-            return targets
+            return WorktreeDiscoverySnapshot(targets: targets, currentLinkedPaths: currentLinkedPaths)
         }.value
     }
 
@@ -239,5 +246,16 @@ public struct WorktreeTarget: Identifiable, Codable, Equatable, Sendable {
         guard status == 0 else { return nil }
         let length = host.firstIndex(of: 0) ?? host.count
         return String(decoding: host.prefix(length).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
+}
+
+public struct WorktreeDiscoverySnapshot: Equatable, Sendable {
+    public let targets: [WorktreeTarget]
+    /// `nil` means Git could not provide an authoritative worktree listing.
+    public let currentLinkedPaths: Set<String>?
+
+    public init(targets: [WorktreeTarget], currentLinkedPaths: Set<String>?) {
+        self.targets = targets
+        self.currentLinkedPaths = currentLinkedPaths
     }
 }

@@ -85,6 +85,45 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(config.preferences.logRetentionDays, PreferencesConfig.defaultLogRetentionDays)
     }
 
+    func testLegacyServiceWithoutNewOptionalFieldsUsesDefaults() throws {
+        let workspaceID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let serviceID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+        let data = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1,
+            "workspaces": [[
+                "id": workspaceID.uuidString,
+                "name": "Workspace",
+                "rootDirectory": "/tmp",
+                "iconSymbol": "terminal.fill",
+                "tintHex": "#FF7A59",
+                "environment": [],
+                "services": [[
+                    "id": serviceID.uuidString,
+                    "name": "Web",
+                    "workingDirectory": ["kind": "relative", "path": "."],
+                    "command": "echo web",
+                    "includeInStartAll": true,
+                    "environment": [],
+                    "healthCheck": ["kind": "none"]
+                ]]
+            ]],
+            "preferences": [
+                "shellPath": "",
+                "logFileSizeMiB": 5,
+                "logFileCount": 3,
+                "sigintGraceSeconds": 8,
+                "sigtermGraceSeconds": 3
+            ]
+        ])
+
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        let service = try XCTUnwrap(config.workspaces.first?.services.first)
+
+        XCTAssertNil(service.mutualExclusionGroup)
+        XCTAssertNil(service.portEnvironmentVariable)
+        XCTAssertEqual(service.effectivePortEnvironmentVariable, "PORT")
+    }
+
     func testDecodingFutureSchemaIsRejected() throws {
         let data = try JSONSerialization.data(withJSONObject: [
             "schemaVersion": 2,

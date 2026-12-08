@@ -13,6 +13,7 @@ public struct ValidationIssue: Equatable, Sendable {
         case duplicateEnvironmentKey
         case invalidHTTPURL
         case invalidTCPPort
+        case invalidPortEnvironmentVariable
         case invalidZshPath
         case invalidPreferenceRange
     }
@@ -132,6 +133,22 @@ public struct ConfigValidator {
         for (serviceIndex, service) in workspace.services.enumerated() {
             validateService(service, workspaceRoot: workspace.rootDirectory, at: "\(path).services[\(serviceIndex)]", issues: &issues)
         }
+        for (serviceID, rule) in (workspace.worktreeRules ?? [:]).sorted(by: { $0.key < $1.key }) {
+            validatePortEnvironmentVariable(
+                rule.portEnvironmentVariable,
+                at: "\(path).worktreeRules[\(serviceID)].portEnvironmentVariable",
+                issues: &issues
+            )
+        }
+        for (worktreePath, rules) in (workspace.worktreeOverrides ?? [:]).sorted(by: { $0.key < $1.key }) {
+            for (serviceID, rule) in rules.sorted(by: { $0.key < $1.key }) {
+                validatePortEnvironmentVariable(
+                    rule.portEnvironmentVariable,
+                    at: "\(path).worktreeOverrides[\(worktreePath)][\(serviceID)].portEnvironmentVariable",
+                    issues: &issues
+                )
+            }
+        }
         return issues
     }
 
@@ -152,6 +169,26 @@ public struct ConfigValidator {
             issues.append(.init(path: "\(path).listeningPorts", code: .invalidTCPPort,
                                 message: "TCP 监听端口需在 1 到 65535 之间且不能重复。"))
         }
+        validatePortEnvironmentVariable(
+            service.portEnvironmentVariable,
+            at: "\(path).portEnvironmentVariable",
+            issues: &issues
+        )
+    }
+
+    private func validatePortEnvironmentVariable(
+        _ value: String?,
+        at path: String,
+        issues: inout [ValidationIssue]
+    ) {
+        guard let variable = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !variable.isEmpty,
+              !isValidEnvironmentKey(variable) else { return }
+        issues.append(.init(
+            path: path,
+            code: .invalidPortEnvironmentVariable,
+            message: "端口环境变量名只能包含字母、数字和下划线，且不能以数字开头。"
+        ))
     }
 
     private func validateEnvironment(_ entries: [EnvironmentEntry], at path: String, issues: inout [ValidationIssue]) {

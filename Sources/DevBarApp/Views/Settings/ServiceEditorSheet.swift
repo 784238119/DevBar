@@ -32,6 +32,10 @@ struct ServiceEditorSheet: View {
         noListeningPorts || (parsedPorts.count == portTokens.count && Set(parsedPorts).count == parsedPorts.count &&
             parsedPorts.allSatisfy { (1...65535).contains($0) })
     }
+    private var portVariableValid: Bool {
+        let value = service.effectivePortEnvironmentVariable
+        return value.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -93,7 +97,7 @@ struct ServiceEditorSheet: View {
                     }
                 }
                 .buttonStyle(SettingsGradientButtonStyle())
-                .disabled(!portsValid)
+                .disabled(!portsValid || !portVariableValid)
             }
             .padding(.horizontal, 20)
             .frame(height: 60)
@@ -132,6 +136,20 @@ struct ServiceEditorSheet: View {
 
                 Toggle("加入启动全部", isOn: $service.includeInStartAll)
                     .toggleStyle(.switch)
+
+                TextField("端口环境变量", text: portEnvironmentVariable)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("service.portEnvironmentVariable")
+                Text("指定端口启动时会写入此变量。留空使用 PORT。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(portVariableValid ? DevBarTheme.textSecondary : .red)
+
+                TextField("互斥组（选填）", text: mutualExclusionGroup)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("service.mutualExclusionGroup")
+                Text("同一工作区内，同名组的服务启动时会自动停止旧实例。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(DevBarTheme.textSecondary)
             }
         }
     }
@@ -283,6 +301,24 @@ struct ServiceEditorSheet: View {
         switch service.workingDirectory {
         case let .relative(path): "相对：\(path)"
         case let .absolute(path): "绝对：\(path)"
+        }
+    }
+
+    private var portEnvironmentVariable: Binding<String> {
+        Binding {
+            service.effectivePortEnvironmentVariable
+        } set: { value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            service.portEnvironmentVariable = trimmed.isEmpty ? nil : trimmed
+        }
+    }
+
+    private var mutualExclusionGroup: Binding<String> {
+        Binding {
+            service.mutualExclusionGroup ?? ""
+        } set: { value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            service.mutualExclusionGroup = trimmed.isEmpty ? nil : trimmed
         }
     }
 }

@@ -5,6 +5,15 @@ public protocol ConfigurationPersisting: Sendable {
     func persist(_ configuration: AppConfig) async throws
 }
 
+public protocol WorktreeLogTrashing: Sendable {
+    func trashWorktreeLogs(
+        workspaceID: UUID,
+        serviceIDs: [UUID],
+        path: String,
+        configuration: AppConfig
+    ) async throws -> Int
+}
+
 extension ConfigurationStore: ConfigurationPersisting {
     public func persist(_ configuration: AppConfig) async throws {
         try save(configuration)
@@ -60,7 +69,7 @@ public enum DeletionCoordinatorError: Error, Equatable, Sendable, LocalizedError
 
 /// Performs the irreversible-looking portion of configuration deletion as a recoverable,
 /// ordered transaction: move the exact UUID-derived logs first, then persist configuration.
-public actor DeletionCoordinator {
+public actor DeletionCoordinator: WorktreeLogTrashing {
     private let paths: AppPaths
     private let trasher: any Trashing
     private let configurationStore: any ConfigurationPersisting
@@ -174,6 +183,41 @@ public actor DeletionCoordinator {
                 )
             }
         }
+    }
+
+    public func trashWorktreeLogs(
+        workspaceID: UUID,
+        serviceIDs: [UUID],
+        path: String,
+        configuration: AppConfig
+    ) async throws -> Int {
+        let root = paths.logsRootURL(for: configuration.preferences)
+        var movedItemCount = 0
+        for serviceID in serviceIDs {
+            let instanceID = WorktreeTarget.instanceID(workspaceID: workspaceID, serviceID: serviceID, path: path)
+            do {
+                if try await trashLogs(
+                    for: .service(workspaceID: workspaceID, serviceID: instanceID),
+                    logsRootURL: root
+                ) == .recoverableFromTrash {
+                    movedItemCount += 1
+                }
+            } catch let error as DeletionCoordinatorError {
+                if case let .trashFailed(_, message) = error {
+                    throw DeletionCoordinatorError.trashFailed(
+                        recoverableItemCount: movedItemCount,
+                        message: message
+                    )
+                }
+                throw error
+            } catch {
+                throw DeletionCoordinatorError.trashFailed(
+                    recoverableItemCount: movedItemCount,
+                    message: error.localizedDescription
+                )
+            }
+        }
+        return movedItemCount
     }
 
     private func removing(
