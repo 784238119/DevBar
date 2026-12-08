@@ -3,6 +3,54 @@ import XCTest
 @testable import DevBarCore
 
 final class DeletionCoordinatorTests: XCTestCase {
+    func testDeletingServiceAlsoTrashesWorktreeLogsAndRemovesOverrides() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try fixture.createServiceLogs()
+        var configuration = fixture.configuration
+        let path = fixture.root.appendingPathComponent("checkout").path
+        configuration.workspaces[0].worktreeOverrides = [
+            path: [fixture.serviceID.uuidString: .init(ports: [], command: nil, relativeDirectory: nil,
+                                                      environment: [], healthCheck: .none)]
+        ]
+        let id = WorktreeTarget.instanceID(workspaceID: fixture.workspaceID, serviceID: fixture.serviceID, path: path)
+        let worktreeLogs = fixture.workspaceLogsURL.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: worktreeLogs, withIntermediateDirectories: true)
+        let recorder = OperationRecorder()
+        let coordinator = DeletionCoordinator(paths: fixture.paths, trasher: RecordingTrasher(recorder: recorder),
+                                              configurationStore: RecordingConfigurationStore(recorder: recorder))
+        let result = try await coordinator.delete(.service(workspaceID: fixture.workspaceID, serviceID: fixture.serviceID),
+                                                  from: configuration)
+        guard case let .deleted(updated) = result else { return XCTFail("Expected successful deletion") }
+        XCTAssertNil(updated.workspaces[0].worktreeOverrides)
+        let operations = await recorder.operations
+        XCTAssertEqual(operations, [.trash(fixture.serviceLogsURL.standardizedFileURL), .trash(worktreeLogs.standardizedFileURL), .save])
+    }
+
+    func testDeletingServiceTrashesInheritedLogsAfterCheckoutDisappears() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let path = fixture.root.appendingPathComponent("removed-checkout").path
+        let instance = WorktreeTarget.instanceID(workspaceID: fixture.workspaceID, serviceID: fixture.serviceID, path: path)
+        let logs = LogStore(paths: fixture.paths)
+        try await logs.prepare(workspaceID: fixture.workspaceID, serviceID: instance)
+        await logs.recordWorktreeLogPath(workspaceID: fixture.workspaceID, instanceID: instance, path: path)
+
+        let reopened = LogStore(paths: fixture.paths)
+        let restored = await reopened.worktreeLogPaths(in: fixture.configuration)
+        XCTAssertEqual(restored[instance], path)
+
+        let recorder = OperationRecorder()
+        let coordinator = DeletionCoordinator(paths: fixture.paths, trasher: RecordingTrasher(recorder: recorder),
+                                              configurationStore: RecordingConfigurationStore(recorder: recorder))
+        let result = try await coordinator.delete(.service(workspaceID: fixture.workspaceID, serviceID: fixture.serviceID),
+                                                  from: fixture.configuration)
+        guard case .deleted = result else { return XCTFail("Expected successful deletion") }
+        let directory = fixture.workspaceLogsURL.appendingPathComponent(instance.uuidString.lowercased(), isDirectory: true)
+        let operations = await recorder.operations
+        XCTAssertEqual(operations, [.trash(directory.standardizedFileURL), .save])
+    }
+
     func testServiceDeletionTrashesOnlyExactUUIDDerivedDirectoryBeforeSaving() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }

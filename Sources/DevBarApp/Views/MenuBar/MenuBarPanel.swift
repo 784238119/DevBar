@@ -17,9 +17,7 @@ struct MenuBarPanel: View {
     }
 
     private var serviceSummary: (text: String, color: Color) {
-        let states = appState.config.workspaces
-            .flatMap(\.services)
-            .map { appState.serviceStates[$0.id] ?? .stopped }
+        let states = appState.configuredServiceStates
 
         guard !states.isEmpty else {
             return ("尚未配置服务", DevBarTheme.textSecondary)
@@ -98,23 +96,12 @@ struct MenuBarPanel: View {
         } else {
             LazyVStack(spacing: 14) {
                 ForEach(Array(appState.config.workspaces.enumerated()), id: \.element.id) { index, workspace in
-                    WorkspaceCardView(
+                    WorktreeWorkspaceView(
                         workspace: workspace,
-                        states: appState.serviceStates,
+                        appState: appState,
                         memoryUsage: resourceMonitor.serviceResidentBytes,
                         initiallyExpanded: index == 0,
-                        toggleService: { serviceID in
-                            Task {
-                                if isActive(appState.serviceStates[serviceID] ?? .stopped) {
-                                    await appState.stop(serviceID: serviceID)
-                                } else {
-                                    await appState.start(serviceID: serviceID, workspaceID: workspace.id)
-                                }
-                            }
-                        },
-                        openLogs: openLogs,
-                        startAll: { Task { await appState.startAll(workspaceID: workspace.id) } },
-                        stopAll: { Task { await appState.stopAll(workspaceID: workspace.id) } }
+                        openLogs: openLogs
                     )
                 }
             }

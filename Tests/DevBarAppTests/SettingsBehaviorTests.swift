@@ -451,6 +451,18 @@ final class SettingsBehaviorTests: XCTestCase {
             result.workspaces = ids.compactMap { byID[$0] }
         case let .updatePreferences(preferences):
             result.preferences = preferences
+        case let .setWorktreeOverride(workspaceID, path, serviceID, value):
+            if let index = result.workspaces.firstIndex(where: { $0.id == workspaceID }) {
+                if let path {
+                    var overrides = result.workspaces[index].worktreeOverrides ?? [:]
+                    overrides[path, default: [:]][serviceID.uuidString] = value
+                    result.workspaces[index].worktreeOverrides = overrides
+                } else {
+                    var rules = result.workspaces[index].worktreeRules ?? [:]
+                    rules[serviceID.uuidString] = value
+                    result.workspaces[index].worktreeRules = rules
+                }
+            }
         }
         return result
     }

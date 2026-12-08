@@ -211,9 +211,12 @@ final class SettingsViewModel {
     }
 
     func chooseWorkspaceRoot(_ workspaceID: UUID) async {
-        guard let index = draft.workspaces.firstIndex(where: { $0.id == workspaceID }),
-              let directory = await directoryPicker.chooseDirectory()
-        else { return }
+        guard !isLocked(workspaceID), let directory = await directoryPicker.chooseDirectory() else { return }
+        guard !isLocked(workspaceID) else {
+            setNotice(.failure("请先停止此工作区的服务，再切换默认目录。"))
+            return
+        }
+        guard let index = draft.workspaces.firstIndex(where: { $0.id == workspaceID }) else { return }
         draft.workspaces[index].rootDirectory = directory.standardizedFileURL.path
         await commitWorkspace(workspaceID)
     }
@@ -432,6 +435,13 @@ final class SettingsViewModel {
         issues = []
         setNotice(nil)
         refreshedShellPath = nil
+    }
+
+    func saveWorktreeOverride(workspaceID: UUID, path: String?, serviceID: UUID, value: WorktreeServiceOverride?) async throws {
+        if !(await commitEvent(.setWorktreeOverride(workspaceID: workspaceID, path: path, serviceID: serviceID, value: value),
+                               validationIssues: [])) {
+            throw WorktreeError.invalid("保存失败，请检查工作区设置。")
+        }
     }
 
     @discardableResult

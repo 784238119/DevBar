@@ -26,7 +26,7 @@ struct LogWindowView: View {
         )
         .background(background.ignoresSafeArea())
         .foregroundStyle(DevBarTheme.textPrimary)
-        .task { await viewModel.start() }
+        .task(id: ObjectIdentifier(viewModel)) { await viewModel.start() }
         .task { await resourceMonitor.start() }
         .confirmationDialog(
             "删除所选服务的日志历史？",
@@ -176,6 +176,9 @@ struct LogWindowView: View {
             if viewModel.services.isEmpty {
                 Text("暂无服务").tag(UUID?.none)
             } else {
+                if viewModel.selectedServiceID == nil {
+                    Text("请选择服务").tag(UUID?.none)
+                }
                 ForEach(viewModel.services) { service in
                     Text("\(service.workspaceName) · \(service.serviceName)")
                         .tag(Optional(service.serviceID))

@@ -20,18 +20,21 @@ final class MCPToolHandler {
     static var tools: [Tool] {
         let workspaceID: Value = ["type": "string", "format": "uuid", "description": "DevBar workspace UUID"]
         let serviceID: Value = ["type": "string", "format": "uuid", "description": "DevBar service UUID"]
+        let path: Value = ["type": "string", "description": "Exact worktree path returned by list_worktrees"]
+        let cwd: Value = ["type": "string", "description": "Absolute current directory of the AI task on the Mac running DevBar. Pass it to select that checkout automatically."]
         let readOnly = Tool.Annotations(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false)
         let control = Tool.Annotations(readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false)
         return [
             Tool(name: "get_app_info", description: "Get the running DevBar application's version, build, and launch time.", inputSchema: schema(), annotations: readOnly),
             Tool(name: "get_current_time", description: "Get the current time on the Mac running DevBar.", inputSchema: schema(), annotations: readOnly),
             Tool(name: "list_workspaces", description: "List configured DevBar workspaces and their IDs.", inputSchema: schema(), annotations: readOnly),
-            Tool(name: "list_services", description: "List configured services and their current states, optionally within one workspace.", inputSchema: schema(properties: ["workspace_id": workspaceID]), annotations: readOnly),
-            Tool(name: "get_service_status", description: "Get one service's current state, run ID, and last start time.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID], required: ["workspace_id", "service_id"]), annotations: readOnly),
-            Tool(name: "get_service_logs", description: "Read up to 200 recent sanitized log records for one service. Logs may contain application secrets.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "limit": ["type": "integer", "minimum": 1, "maximum": 200]], required: ["workspace_id", "service_id"]), annotations: readOnly),
-            Tool(name: "start_service", description: "Start one configured service using DevBar's saved command.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID], required: ["workspace_id", "service_id"]), annotations: control),
-            Tool(name: "stop_service", description: "Stop one configured service using DevBar's graceful process-group policy.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID], required: ["workspace_id", "service_id"]), annotations: control),
-            Tool(name: "restart_service", description: "Wait for one service to stop, then start it again using the latest saved configuration.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID], required: ["workspace_id", "service_id"]), annotations: control)
+            Tool(name: "list_worktrees", description: "List Git worktrees and the default directory for a workspace.", inputSchema: schema(properties: ["workspace_id": workspaceID], required: ["workspace_id"]), annotations: readOnly),
+            Tool(name: "list_services", description: "List configured services and their current states, optionally within one workspace.", inputSchema: schema(properties: ["workspace_id": workspaceID, "worktree_path": path, "cwd": cwd]), annotations: readOnly),
+            Tool(name: "get_service_status", description: "Get one service's current state, run ID, and last start time.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: readOnly),
+            Tool(name: "get_service_logs", description: "Read up to 200 recent sanitized log records for one service. Logs may contain application secrets.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd, "limit": ["type": "integer", "minimum": 1, "maximum": 200]], required: ["workspace_id", "service_id"]), annotations: readOnly),
+            Tool(name: "start_service", description: "Start one configured service using DevBar's saved command.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: control),
+            Tool(name: "stop_service", description: "Stop one configured service using DevBar's graceful process-group policy.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: control),
+            Tool(name: "restart_service", description: "Wait for one service to stop, then start it again using the latest saved configuration.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: control)
         ]
     }
 
@@ -60,23 +63,35 @@ final class MCPToolHandler {
                     WorkspaceInfo(id: $0.id.uuidString.lowercased(), name: $0.name,
                                   rootDirectory: $0.rootDirectory, serviceCount: $0.services.count)
                 })
+            case "list_worktrees":
+                try requireConfiguration()
+                guard let id = try optionalUUID("workspace_id", in: params.arguments),
+                      let workspace = appState.config.workspaces.first(where: { $0.id == id }) else {
+                    throw ToolError.workspaceNotFound
+                }
+                return try result(await appState.worktreeTargets(for: workspace))
             case "list_services":
                 try requireConfiguration()
                 let requestedID = try optionalUUID("workspace_id", in: params.arguments)
                 let workspaces = appState.config.workspaces.filter { requestedID == nil || $0.id == requestedID }
                 if requestedID != nil, workspaces.isEmpty { throw ToolError.workspaceNotFound }
+                if requestedID == nil && (params.arguments?["worktree_path"] != nil || params.arguments?["cwd"] != nil) {
+                    throw ToolError.workspaceNotFound
+                }
                 var services: [ServiceInfo] = []
                 for workspace in workspaces {
+                    let path = try await requestedPath(params.arguments, in: workspace)
+                    try await validate(path, in: workspace)
                     for service in workspace.services {
-                        services.append(await describe(service, in: workspace))
+                        services.append(await describe(service, in: workspace, path: path))
                     }
                 }
                 return try result(services)
             case "get_service_status":
-                let (workspace, service) = try target(from: params.arguments)
-                return try result(await describe(service, in: workspace))
+                let (workspace, service, path) = try await target(from: params.arguments)
+                return try result(await describe(service, in: workspace, path: path))
             case "get_service_logs":
-                let (workspace, service) = try target(from: params.arguments)
+                let (workspace, service, path) = try await target(from: params.arguments)
                 let requestedLimit: Int
                 if let provided = params.arguments?["limit"] {
                     guard let value = provided.intValue else { throw ToolError.invalidLimit }
@@ -86,7 +101,7 @@ final class MCPToolHandler {
                 }
                 guard (1...200).contains(requestedLimit) else { throw ToolError.invalidLimit }
                 let entries = await logStore.readRecent(
-                    workspaceID: workspace.id, serviceID: service.id, limit: requestedLimit
+                    workspaceID: workspace.id, serviceID: AppState.instanceID(service.id, workspace: workspace, path: path), limit: requestedLimit
                 )
                 var remainingBytes = 128 * 1_024
                 var selected: [LogInfo] = []
@@ -112,29 +127,40 @@ final class MCPToolHandler {
                 return try result(LogResult(
                     workspaceID: workspace.id.uuidString.lowercased(),
                     serviceID: service.id.uuidString.lowercased(),
+                    worktreePath: path,
                     entries: Array(selected.reversed()),
                     truncated: truncatedEntry || selected.count < entries.count
                 ))
             case "start_service":
-                let (workspace, service) = try target(from: params.arguments)
+                let (workspace, service, path) = try await configuredTarget(from: params.arguments)
                 try requireStartReady()
-                await appState.start(serviceID: service.id, workspaceID: workspace.id)
-                return try await startResult(service, in: workspace)
+                if let path {
+                    try await appState.startWorktree(workspaceID: workspace.id, path: path, serviceID: service.id)
+                } else if let error = await appState.start(serviceID: service.id, workspaceID: workspace.id) {
+                    throw error
+                }
+                return try await startResult(service, in: workspace, path: path)
             case "stop_service":
-                let (workspace, service) = try target(from: params.arguments)
-                await appState.stop(serviceID: service.id)
-                let info = await describe(service, in: workspace)
+                let (workspace, service, path) = try await target(from: params.arguments)
+                let instanceID = AppState.instanceID(service.id, workspace: workspace, path: path)
+                await appState.stop(serviceID: instanceID)
+                let info = await describe(service, in: workspace, path: path)
                 if info.state == "failed" { throw ToolError.stopFailed }
                 return try result(info)
             case "restart_service":
-                let (workspace, service) = try target(from: params.arguments)
+                let (workspace, service, path) = try await configuredTarget(from: params.arguments)
                 try requireStartReady()
-                guard restarting.insert(service.id).inserted else { throw ToolError.restartInProgress }
+                if let path, path != WorktreeTarget.canonical(workspace.rootDirectory) {
+                    try await appState.restartWorktree(workspaceID: workspace.id, path: path, serviceID: service.id)
+                    return try await startResult(service, in: workspace, path: path)
+                }
+                let instanceID = service.id
+                guard restarting.insert(instanceID).inserted else { throw ToolError.restartInProgress }
                 defer { restarting.remove(service.id) }
                 let state = await supervisor.state(for: service.id)
                 switch state {
                 case .starting, .running, .ready, .unready, .stopping:
-                    await appState.stop(serviceID: service.id)
+                    await appState.stop(serviceID: instanceID)
                     let waitSeconds = appState.config.preferences.sigintGraceSeconds
                         + appState.config.preferences.sigtermGraceSeconds + 10
                     let deadline = ContinuousClock.now.advanced(by: .seconds(waitSeconds))
@@ -153,8 +179,12 @@ final class MCPToolHandler {
                 guard appState.config.workspaces.contains(where: {
                     $0.id == workspace.id && $0.services.contains(where: { $0.id == service.id })
                 }) else { throw ToolError.serviceNotFound }
-                await appState.start(serviceID: service.id, workspaceID: workspace.id)
-                return try await startResult(service, in: workspace)
+                if let path {
+                    try await appState.startWorktree(workspaceID: workspace.id, path: path, serviceID: service.id)
+                } else if let error = await appState.start(serviceID: service.id, workspaceID: workspace.id) {
+                    throw error
+                }
+                return try await startResult(service, in: workspace, path: path)
             default:
                 throw ToolError.unknownTool
             }
@@ -195,7 +225,37 @@ final class MCPToolHandler {
         return id
     }
 
-    private func target(from arguments: [String: Value]?) throws -> (WorkspaceConfig, ServiceConfig) {
+    private func requestedPath(_ arguments: [String: Value]?, in workspace: WorkspaceConfig) async throws -> String? {
+        if let value = arguments?["worktree_path"] {
+            guard arguments?["cwd"] == nil, let path = value.stringValue, path.hasPrefix("/") else {
+                throw WorktreeError.invalid("请提供 worktree_path 或 cwd 其中一项，使用绝对路径。")
+            }
+            return path
+        }
+        guard let value = arguments?["cwd"] else { return nil }
+        guard let path = value.stringValue, path.hasPrefix("/"),
+              let target = await WorktreeTarget.matching(directory: path, in: workspace) else {
+            throw WorktreeError.invalid("cwd 不属于此工作区可用的运行目录。")
+        }
+        return target.path
+    }
+
+    private func validate(_ path: String?, in workspace: WorkspaceConfig) async throws {
+        if let path, path != WorktreeTarget.canonical(workspace.rootDirectory),
+           workspace.worktreeOverrides?[path] == nil,
+           !appState.knowsWorktreePath(path, in: workspace),
+           !(await WorktreeTarget.discover(workspace)).contains(where: { $0.path == path }) {
+            throw WorktreeError.invalid("未找到指定的 Worktree：\(path)")
+        }
+    }
+
+    private func target(from arguments: [String: Value]?) async throws -> (WorkspaceConfig, ServiceConfig, String?) {
+        let target = try await configuredTarget(from: arguments)
+        try await validate(target.2, in: target.0)
+        return target
+    }
+
+    private func configuredTarget(from arguments: [String: Value]?) async throws -> (WorkspaceConfig, ServiceConfig, String?) {
         try requireConfiguration()
         guard let workspaceID = try optionalUUID("workspace_id", in: arguments),
               let serviceID = try optionalUUID("service_id", in: arguments) else {
@@ -207,11 +267,12 @@ final class MCPToolHandler {
         guard let service = workspace.services.first(where: { $0.id == serviceID }) else {
             throw ToolError.serviceNotFound
         }
-        return (workspace, service)
+        return (workspace, service, try await requestedPath(arguments, in: workspace))
     }
 
-    private func describe(_ service: ServiceConfig, in workspace: WorkspaceConfig) async -> ServiceInfo {
-        let runtime = await supervisor.runtime(for: service.id)
+    private func describe(_ service: ServiceConfig, in workspace: WorkspaceConfig, path: String?) async -> ServiceInfo {
+        let instanceID = AppState.instanceID(service.id, workspace: workspace, path: path)
+        let runtime = await supervisor.runtime(for: instanceID)
         let state = runtime?.state ?? .stopped
         let stateName: String
         let runID: UUID?
@@ -236,16 +297,18 @@ final class MCPToolHandler {
             workspaceID: workspace.id.uuidString.lowercased(),
             serviceID: service.id.uuidString.lowercased(),
             workspaceName: workspace.name,
+            worktreePath: path,
             name: service.name,
             state: stateName,
             runID: runID?.uuidString.lowercased(),
             lastStartedAt: runtime?.startedAt.map { timestamp($0) },
+            listeningPorts: appState.listeningPorts(for: instanceID),
             detail: detail
         )
     }
 
-    private func startResult(_ service: ServiceConfig, in workspace: WorkspaceConfig) async throws -> CallTool.Result {
-        let info = await describe(service, in: workspace)
+    private func startResult(_ service: ServiceConfig, in workspace: WorkspaceConfig, path: String?) async throws -> CallTool.Result {
+        let info = await describe(service, in: workspace, path: path)
         if info.state == "stopped" || info.state == "failed" || info.state == "stopping" {
             throw ToolError.startFailed(info.detail)
         }
@@ -285,10 +348,12 @@ private struct ServiceInfo: Codable {
     let workspaceID: String
     let serviceID: String
     let workspaceName: String
+    let worktreePath: String?
     let name: String
     let state: String
     let runID: String?
     let lastStartedAt: String?
+    let listeningPorts: [Int]?
     let detail: String?
 }
 
@@ -301,6 +366,7 @@ private struct LogInfo: Codable {
 private struct LogResult: Codable {
     let workspaceID: String
     let serviceID: String
+    let worktreePath: String?
     let entries: [LogInfo]
     let truncated: Bool
 }

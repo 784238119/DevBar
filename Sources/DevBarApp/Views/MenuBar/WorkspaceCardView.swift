@@ -11,6 +11,9 @@ struct WorkspaceCardView: View {
     let openLogs: (UUID) -> Void
     let startAll: () -> Void
     let stopAll: () -> Void
+    let restartService: ((UUID) -> Void)?
+    let allowsStart: Bool
+    let disabledLogs: Set<UUID>
 
     @State private var isExpanded: Bool
 
@@ -22,7 +25,10 @@ struct WorkspaceCardView: View {
         toggleService: @escaping (UUID) -> Void,
         openLogs: @escaping (UUID) -> Void,
         startAll: @escaping () -> Void,
-        stopAll: @escaping () -> Void
+        stopAll: @escaping () -> Void,
+        restartService: ((UUID) -> Void)? = nil,
+        allowsStart: Bool = true,
+        disabledLogs: Set<UUID> = []
     ) {
         self.workspace = workspace
         self.states = states
@@ -31,6 +37,9 @@ struct WorkspaceCardView: View {
         self.openLogs = openLogs
         self.startAll = startAll
         self.stopAll = stopAll
+        self.restartService = restartService
+        self.allowsStart = allowsStart
+        self.disabledLogs = disabledLogs
         _isExpanded = State(initialValue: initiallyExpanded)
     }
 
@@ -90,6 +99,7 @@ struct WorkspaceCardView: View {
                     .background(DevBarTheme.surfaceStrong, in: Circle())
                     .overlay(Circle().stroke(DevBarTheme.separator.opacity(0.82), lineWidth: 1))
                     .buttonStyle(DevBarPressButtonStyle())
+                    .disabled(allStopped && !allowsStart)
                     .help(allStopped ? "启动此工作区" : "停止此工作区")
                     .accessibilityLabel(allStopped ? "启动全部" : "停止全部")
                     .accessibilityIdentifier("workspace.startAll.\(workspace.id.uuidString)")
@@ -115,8 +125,15 @@ struct WorkspaceCardView: View {
                             state: states[service.id] ?? .stopped,
                             residentBytes: memoryUsage[service.id],
                             openLogs: { openLogs(service.id) },
-                            toggle: { toggleService(service.id) }
+                            toggle: { toggleService(service.id) },
+                            allowsStart: allowsStart,
+                            allowsLogs: !disabledLogs.contains(service.id)
                         )
+                        .contextMenu {
+                            if let restartService {
+                                Button("重启服务") { restartService(service.id) }
+                            }
+                        }
                         if index < workspace.services.count - 1 {
                             Divider()
                                 .overlay(DevBarTheme.separator.opacity(0.55))

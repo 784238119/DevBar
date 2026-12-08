@@ -43,7 +43,7 @@ struct AppDependencies {
         let paths = AppPaths(applicationSupport: applicationSupportRoot)
         let configurationStore = InMemoryConfigurationStore(configuration: configuration)
         let logs = LogStore(paths: paths)
-        let supervisor = UITestProcessSupervisor(configuration: configuration)
+        let supervisor = UITestProcessSupervisor()
         let shell = StaticShellEnvironment()
         return AppDependencies(
             appState: AppState(
@@ -109,7 +109,7 @@ struct AppDependencies {
 
     func makeLogViewModel(selectedServiceID: UUID? = nil) -> LogViewModel {
         LogViewModel(
-            services: LogServiceDescriptor.all(in: appState.config),
+            services: LogServiceDescriptor.all(in: appState.config, worktreeInstancePaths: appState.knownWorktreeLogPaths),
             selectedServiceID: selectedServiceID,
             store: logStore,
             maximumEntries: appState.config.preferences.logViewerEntryLimit,
@@ -193,13 +193,9 @@ private actor StaticShellEnvironment: ShellEnvironmentProviding {
 }
 
 private actor UITestProcessSupervisor: ProcessSupervising {
-    private let configuration: AppConfig
+    private var runningWorkspaces: [UUID: UUID] = [:]
     private var stateContinuations: [UUID: AsyncStream<ServiceRuntime>.Continuation] = [:]
     private var eventContinuations: [UUID: AsyncStream<SupervisedServiceRuntimeEvent>.Continuation] = [:]
-
-    init(configuration: AppConfig) {
-        self.configuration = configuration
-    }
 
     func stateUpdates() -> AsyncStream<ServiceRuntime> {
         let id = UUID()
@@ -222,26 +218,25 @@ private actor UITestProcessSupervisor: ProcessSupervising {
     }
 
     func start(service: ServiceConfig, workspace: WorkspaceConfig, preferences _: PreferencesConfig) {
+        runningWorkspaces[service.id] = workspace.id
         emit(.init(workspaceID: workspace.id, serviceID: service.id, state: .running(runID: UUID())))
     }
 
     func stop(serviceID: UUID) {
-        guard let workspace = configuration.workspaces.first(where: { workspace in
-            workspace.services.contains(where: { $0.id == serviceID })
-        }) else { return }
-        emit(.init(workspaceID: workspace.id, serviceID: serviceID, state: .stopped))
+        guard let workspaceID = runningWorkspaces.removeValue(forKey: serviceID) else { return }
+        emit(.init(workspaceID: workspaceID, serviceID: serviceID, state: .stopped))
     }
 
     func startAll(workspace: WorkspaceConfig, preferences _: PreferencesConfig) {
         for service in workspace.services where service.includeInStartAll {
+            runningWorkspaces[service.id] = workspace.id
             emit(.init(workspaceID: workspace.id, serviceID: service.id, state: .running(runID: UUID())))
         }
     }
 
     func stopAll(workspaceID: UUID) {
-        guard let workspace = configuration.workspaces.first(where: { $0.id == workspaceID }) else { return }
-        for service in workspace.services {
-            emit(.init(workspaceID: workspaceID, serviceID: service.id, state: .stopped))
+        for serviceID in runningWorkspaces.filter({ $0.value == workspaceID }).keys {
+            stop(serviceID: serviceID)
         }
     }
 

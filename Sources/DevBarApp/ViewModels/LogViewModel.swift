@@ -25,9 +25,9 @@ struct LogServiceDescriptor: Identifiable, Hashable, Sendable {
         self.serviceName = serviceName
     }
 
-    static func all(in configuration: AppConfig) -> [LogServiceDescriptor] {
+    static func all(in configuration: AppConfig, worktreeInstancePaths: [UUID: String] = [:]) -> [LogServiceDescriptor] {
         configuration.workspaces.flatMap { workspace in
-            workspace.services.map { service in
+            let defaultServices = workspace.services.map { service in
                 LogServiceDescriptor(
                     workspaceID: workspace.id,
                     serviceID: service.id,
@@ -35,6 +35,21 @@ struct LogServiceDescriptor: Identifiable, Hashable, Sendable {
                     serviceName: service.name
                 )
             }
+            let paths = Set(workspace.worktreeOverrides?.keys.map { $0 } ?? []).union(worktreeInstancePaths.values)
+            let worktreeServices = paths.sorted().flatMap { path in
+                workspace.services.compactMap { service -> LogServiceDescriptor? in
+                    let instanceID = WorktreeTarget.instanceID(workspaceID: workspace.id, serviceID: service.id, path: path)
+                    guard workspace.worktreeOverrides?[path]?[service.id.uuidString] != nil
+                        || worktreeInstancePaths[instanceID] == path else { return nil }
+                    return LogServiceDescriptor(
+                        workspaceID: workspace.id,
+                        serviceID: instanceID,
+                        workspaceName: "\(workspace.name) · \(path)",
+                        serviceName: service.name
+                    )
+                }
+            }.filter { instance in !defaultServices.contains { $0.id == instance.id } }
+            return defaultServices + worktreeServices
         }
     }
 }
@@ -92,9 +107,11 @@ final class LogViewModel {
         deleteHistory: @escaping DeleteHistoryAction
     ) {
         self.services = services
-        self.selectedServiceID = selectedServiceID.flatMap { requested in
-            services.contains(where: { $0.serviceID == requested }) ? requested : nil
-        } ?? services.first?.serviceID
+        if let selectedServiceID {
+            self.selectedServiceID = services.first { $0.serviceID == selectedServiceID }?.serviceID
+        } else {
+            self.selectedServiceID = services.first?.serviceID
+        }
         self.store = store
         self.maximumEntries = min(
             max(maximumEntries, PreferencesConfig.logViewerEntryLimitRange.lowerBound),
