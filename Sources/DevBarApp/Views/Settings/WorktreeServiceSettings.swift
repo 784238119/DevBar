@@ -361,7 +361,7 @@ struct WorktreeServiceSettings: View {
             }
         }
         .padding(16)
-        .frame(width: 500)
+        .frame(idealWidth: 500, maxWidth: 500, alignment: .leading)
     }
 }
 

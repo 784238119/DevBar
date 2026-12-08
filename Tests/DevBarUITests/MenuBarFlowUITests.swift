@@ -180,11 +180,10 @@ final class MenuBarFlowUITests: XCTestCase {
         try git("init", "--initial-branch=main")
         try git("commit", "--allow-empty", "-m", "fixture")
         try git("worktree", "add", "-b", "ui-fixture", branch.path)
-        let fixture = Self.museCubeConfiguration.replacingOccurrences(of: "\"/tmp\"", with: "\"\(main.path)\"")
+        let fixture = Self.museCubeConfiguration
+            .replacingOccurrences(of: "\"/tmp\"", with: "\"\(main.path)\"")
+            .replacingOccurrences(of: "npm run dev", with: "echo worktree fixture; exec /bin/sleep 60")
         let app = try launch(configurationJSON: fixture)
-        if !app.windows.firstMatch.waitForExistence(timeout: 2) {
-            app.typeKey("n", modifierFlags: .command)
-        }
         let checkout = app.buttons.matching(NSPredicate(
             format: "identifier == %@", "worktree.target.\(branch.resolvingSymlinksInPath().path)"
         )).firstMatch
@@ -226,6 +225,11 @@ final class MenuBarFlowUITests: XCTestCase {
         app.launchEnvironment["DEVBAR_TEST_CONFIG"] = configURL.path
         app.launch()
         app.activate()
+        let window = app.windows["DevBar"]
+        if !window.waitForExistence(timeout: 2) {
+            app.typeKey("n", modifierFlags: .command)
+        }
+        XCTAssertTrue(window.waitForExistence(timeout: 5), "UI 测试宿主窗口未打开。")
         return app
     }
 
