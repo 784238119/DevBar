@@ -4,13 +4,15 @@ import SwiftUI
 struct WorkspaceSettingsView: View {
     @Bindable var viewModel: SettingsViewModel
     let workspaceID: UUID
+    let appState: AppState
+    let openLogs: (UUID) -> Void
 
     var body: some View {
         if let index = viewModel.draft.workspaces.firstIndex(where: { $0.id == workspaceID }) {
             WorkspaceSettingsContent(
                 viewModel: viewModel,
                 workspace: $viewModel.draft.workspaces[index],
-                workspaceIndex: index
+                workspaceIndex: index, appState: appState, openLogs: openLogs
             )
         } else {
             ContentUnavailableView("工作区不存在", systemImage: "questionmark.folder")
@@ -22,30 +24,66 @@ private struct WorkspaceSettingsContent: View {
     @Bindable var viewModel: SettingsViewModel
     @Binding var workspace: WorkspaceConfig
     let workspaceIndex: Int
+    let appState: AppState
+    let openLogs: (UUID) -> Void
     @State private var showsEnvironmentEditor = false
     @State private var servicePendingDeletion: ServiceConfig?
     @State private var expandedServiceIDs: Set<UUID> = []
     @State private var hoveredServiceID: UUID?
     @State private var draggedServiceID: UUID?
     @State private var serviceDragOffset: CGFloat = 0
+    @State private var showsWorktrees = false
     @FocusState private var isWorkspaceNameFocused: Bool
 
     private var locked: Bool { viewModel.isLocked(workspace.id) }
     private var workspacePath: String { "workspaces[\(workspaceIndex)]" }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                SettingsEventStatus(isSaving: viewModel.isSaving, notice: viewModel.notice)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 13) {
                 header
-                customization
-                services
+                HStack(spacing: 10) {
+                    tab("服务", icon: "square.stack", worktrees: false)
+                    tab("Worktree", icon: "folder", worktrees: true)
+                }
+                Divider()
             }
             .padding(.horizontal, 24)
-            .padding(.top, 18)
-            .padding(.bottom, 24)
+            .padding(.top, 40)
+            if showsWorktrees {
+                WorktreeSettingsPane(workspace: workspace, appState: appState, openLogs: openLogs) { path, serviceID, value in
+                    try await viewModel.saveWorktreeOverride(workspaceID: workspace.id, path: path,
+                                                             serviceID: serviceID, value: value)
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        SettingsEventStatus(isSaving: viewModel.isSaving, notice: viewModel.notice)
+                        customization
+                        services
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
+                }
+                .scrollIndicators(.hidden)
+            }
         }
-        .scrollIndicators(.hidden)
+    }
+
+    private func tab(_ title: String, icon: String, worktrees: Bool) -> some View {
+        let selected = showsWorktrees == worktrees
+        return Button { showsWorktrees = worktrees } label: {
+            Label(title, systemImage: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(selected ? DevBarTheme.accentMiddle : DevBarTheme.textSecondary)
+                .padding(.horizontal, 14)
+                .frame(height: 33)
+                .background(selected ? DevBarTheme.accentMiddle.opacity(0.13) : .clear,
+                            in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(worktrees ? "settings.worktree" : "settings.services")
     }
 
     private var header: some View {
@@ -75,21 +113,24 @@ private struct WorkspaceSettingsContent: View {
                         guard wasFocused, !isFocused else { return }
                         Task { await viewModel.commitWorkspace(workspace.id) }
                     }
-                HStack(spacing: 8) {
-                    Image(systemName: "folder")
-                    Text(displayPath(workspace.rootDirectory))
-                        .lineLimit(1)
-                    Button {
-                        Task { await viewModel.chooseWorkspaceRoot(workspace.id) }
-                    } label: {
-                        Image(systemName: "folder.badge.gearshape")
+                if !showsWorktrees {
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder")
+                        Text(displayPath(workspace.rootDirectory))
+                            .lineLimit(1)
+                        Button {
+                            Task { await viewModel.chooseWorkspaceRoot(workspace.id) }
+                        } label: {
+                            Image(systemName: "folder.badge.gearshape")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("重新选择工作区目录")
+                        .disabled(locked)
                     }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("重新选择工作区目录")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DevBarTheme.textSecondary)
+                    SettingsFieldError(issue: viewModel.issue(at: "\(workspacePath).rootDirectory"))
                 }
-                .font(.system(size: 12))
-                .foregroundStyle(DevBarTheme.textSecondary)
-                SettingsFieldError(issue: viewModel.issue(at: "\(workspacePath).rootDirectory"))
             }
 
             Spacer()

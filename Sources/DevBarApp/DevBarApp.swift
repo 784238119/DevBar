@@ -354,6 +354,7 @@ private struct SettingsSceneContent: View {
     let updateController: AppUpdateController
     let mainWindowCoordinator: MainWindowCoordinator?
     let installStatusItem: (() -> Void)?
+    var logWindowID = "logs"
     @State private var viewModel: SettingsViewModel?
     @Environment(\.openWindow) private var openWindow
 
@@ -362,6 +363,11 @@ private struct SettingsSceneContent: View {
             if let viewModel {
                 SettingsRootView(
                     viewModel: viewModel,
+                    appState: dependencies.appState,
+                    openLogs: { serviceID in
+                        dependencies.logWindowSelection.serviceID = serviceID
+                        openWindow(id: logWindowID)
+                    },
                     presentationPreferences: presentationPreferences,
                     updateController: updateController,
                     mcpService: dependencies.mcpService
@@ -479,7 +485,7 @@ private struct LogSceneContent: View {
     }
 
     private func updateSelection(to serviceID: UUID?) {
-        if let viewModel {
+        if let viewModel, serviceID == nil || viewModel.services.contains(where: { $0.id == serviceID }) {
             Task { await viewModel.selectService(serviceID) }
         } else {
             viewModel = dependencies.makeLogViewModel(selectedServiceID: serviceID)
@@ -530,6 +536,14 @@ private struct UITestDevBarApp: App {
         }
         .defaultLaunchBehavior(.presented)
         .windowResizability(.contentSize)
+
+        Window("服务日志", id: "ui-test-logs") {
+            LogSceneContent(
+                dependencies: dependencies,
+                presentationPreferences: presentationPreferences
+            )
+        }
+        .defaultLaunchBehavior(.suppressed)
     }
 }
 
@@ -538,8 +552,8 @@ private struct UITestHost: View {
     let dependencies: AppDependencies
     let presentationPreferences: AppPresentationPreferences
     let updateController: AppUpdateController
+    @Environment(\.openWindow) private var openWindow
     @State private var showSettings = false
-    @State private var showLogs = false
     @State private var didHandleFirstLaunch = false
 
     var body: some View {
@@ -548,7 +562,7 @@ private struct UITestHost: View {
             openSettings: { openSettings() },
             openLogs: { serviceID in
                 dependencies.logWindowSelection.serviceID = serviceID
-                showLogs = true
+                openWindow(id: "ui-test-logs")
             }
         )
         .devBarAppearance(presentationPreferences.appearance)
@@ -567,13 +581,8 @@ private struct UITestHost: View {
                 presentationPreferences: presentationPreferences,
                 updateController: updateController,
                 mainWindowCoordinator: nil,
-                installStatusItem: nil
-            )
-        }
-        .sheet(isPresented: $showLogs) {
-            LogSceneContent(
-                dependencies: dependencies,
-                presentationPreferences: presentationPreferences
+                installStatusItem: nil,
+                logWindowID: "ui-test-logs"
             )
         }
     }

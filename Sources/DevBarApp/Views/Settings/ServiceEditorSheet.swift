@@ -6,6 +6,8 @@ struct ServiceEditorSheet: View {
     let workspaceID: UUID
     private let serviceID: UUID?
     @State private var service: ServiceConfig
+    @State private var listeningPorts: String
+    @State private var noListeningPorts: Bool
 
     init(
         viewModel: SettingsViewModel,
@@ -16,9 +18,20 @@ struct ServiceEditorSheet: View {
         self.workspaceID = workspaceID
         serviceID = draft.serviceID
         _service = State(initialValue: draft.service)
+        _listeningPorts = State(initialValue: draft.service.listeningPorts?.map(String.init).joined(separator: ", ") ?? "")
+        _noListeningPorts = State(initialValue: draft.service.listeningPorts == [])
     }
 
     private var locked: Bool { viewModel.isLocked(workspaceID) }
+    private var portTokens: [String] {
+        listeningPorts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] :
+            listeningPorts.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+    private var parsedPorts: [Int] { portTokens.compactMap(Int.init) }
+    private var portsValid: Bool {
+        noListeningPorts || (parsedPorts.count == portTokens.count && Set(parsedPorts).count == parsedPorts.count &&
+            parsedPorts.allSatisfy { (1...65535).contains($0) })
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,6 +62,7 @@ struct ServiceEditorSheet: View {
                     basics
                     command
                     environment
+                    ports
                     health
                 }
                 .padding(20)
@@ -67,7 +81,9 @@ struct ServiceEditorSheet: View {
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 Button("保存服务") {
-                    let draft = ServiceEditorDraft(serviceID: serviceID, service: service)
+                    var updated = service
+                    updated.listeningPorts = noListeningPorts ? [] : (parsedPorts.isEmpty ? nil : parsedPorts)
+                    let draft = ServiceEditorDraft(serviceID: serviceID, service: updated)
                     Task {
                         _ = await viewModel.commitServiceEditor(
                             workspaceID: workspaceID,
@@ -77,6 +93,7 @@ struct ServiceEditorSheet: View {
                     }
                 }
                 .buttonStyle(SettingsGradientButtonStyle())
+                .disabled(!portsValid)
             }
             .padding(.horizontal, 20)
             .frame(height: 60)
@@ -148,6 +165,24 @@ struct ServiceEditorSheet: View {
                     disabled: false,
                     issueForIndex: { _ in nil }
                 )
+            }
+        }
+    }
+
+    private var ports: some View {
+        SettingsSectionCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("TCP 监听端口", systemImage: "network")
+                    .font(.system(size: 14, weight: .bold))
+                Toggle("无监听端口", isOn: $noListeningPorts)
+                TextField("例如 3000, 3001", text: $listeningPorts)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(noListeningPorts)
+                    .accessibilityIdentifier("service.listeningPorts")
+                Text(portsValid ? "用于检查并行实例的端口冲突。留空时从本地健康检查推断。" :
+                    "请输入逗号分隔且互不重复的端口，范围为 1 到 65535。")
+                    .font(.caption)
+                    .foregroundStyle(portsValid ? DevBarTheme.textSecondary : .red)
             }
         }
     }

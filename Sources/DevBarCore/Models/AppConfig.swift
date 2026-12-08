@@ -50,6 +50,21 @@ public struct WorkspaceConfig: Codable, Equatable, Identifiable, Sendable {
     public var tintHex: String
     public var environment: [EnvironmentEntry]
     public var services: [ServiceConfig]
+    public var worktreeOverrides: [String: [String: WorktreeServiceOverride]]? = nil
+    public var worktreeRules: [String: WorktreeServiceOverride]? = nil
+
+    public func worktreeRule(for serviceID: UUID, at path: String) -> WorktreeServiceOverride? {
+        worktreeOverrides?[path]?[serviceID.uuidString] ?? worktreeRules?[serviceID.uuidString]
+    }
+
+    mutating func removeOrphanedWorktreeOverrides() {
+        let serviceIDs = Set(services.map { $0.id.uuidString })
+        worktreeRules = worktreeRules?.filter { serviceIDs.contains($0.key) }
+        guard let worktreeOverrides else { return }
+        let remaining = worktreeOverrides.mapValues { $0.filter { serviceIDs.contains($0.key) } }
+            .filter { !$0.value.isEmpty }
+        self.worktreeOverrides = remaining.isEmpty ? nil : remaining
+    }
 
     public init(
         id: UUID = UUID(),
@@ -78,6 +93,7 @@ public struct ServiceConfig: Codable, Equatable, Identifiable, Sendable {
     public var includeInStartAll: Bool
     public var environment: [EnvironmentEntry]
     public var healthCheck: HealthCheckConfig
+    public var listeningPorts: [Int]?
 
     public init(
         id: UUID = UUID(),
@@ -86,7 +102,8 @@ public struct ServiceConfig: Codable, Equatable, Identifiable, Sendable {
         command: String,
         includeInStartAll: Bool = true,
         environment: [EnvironmentEntry] = [],
-        healthCheck: HealthCheckConfig = .none
+        healthCheck: HealthCheckConfig = .none,
+        listeningPorts: [Int]? = nil
     ) {
         self.id = id
         self.name = name
@@ -95,6 +112,7 @@ public struct ServiceConfig: Codable, Equatable, Identifiable, Sendable {
         self.includeInStartAll = includeInStartAll
         self.environment = environment
         self.healthCheck = healthCheck
+        self.listeningPorts = listeningPorts
     }
 }
 

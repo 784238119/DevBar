@@ -9,6 +9,8 @@ struct ServiceRowView: View {
     let residentBytes: UInt64?
     let openLogs: () -> Void
     let toggle: () -> Void
+    var allowsStart = true
+    var allowsLogs = true
 
     private var isActive: Bool {
         switch state {
@@ -94,7 +96,8 @@ struct ServiceRowView: View {
                         .contentShape(Rectangle())
                 }
                 .foregroundStyle(DevBarTheme.textSecondary)
-                .help("查看 \(service.name) 日志")
+                .help(allowsLogs ? "查看 \(service.name) 日志" : "配置此 Worktree 服务后可查看日志")
+                .disabled(!allowsLogs)
                 .accessibilityLabel("查看 \(service.name) 日志")
                 .accessibilityIdentifier("service.logs.\(service.id.uuidString)")
 
@@ -109,6 +112,7 @@ struct ServiceRowView: View {
                         .contentShape(Rectangle())
                 }
                 .foregroundStyle(isActive ? Color.red : DevBarTheme.accentMiddle)
+                .disabled(!isActive && !allowsStart)
                 .accessibilityLabel(isActive ? "停止 \(service.name)" : "启动 \(service.name)")
                 .accessibilityIdentifier("service.toggle.\(service.id.uuidString)")
             }

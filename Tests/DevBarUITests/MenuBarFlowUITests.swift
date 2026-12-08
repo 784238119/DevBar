@@ -150,6 +150,68 @@ final class MenuBarFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["暂无日志"].exists)
     }
 
+    func testSelectConfigureStartAndStopWorktreeFromMenu() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("UI worktree")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        temporaryURLs.append(root)
+        func git(_ args: String...) throws {
+            let process = Process()
+            let commandLineToolsGit = "/Library/Developer/CommandLineTools/usr/bin/git"
+            let xcodeGit = "/Applications/Xcode.app/Contents/Developer/usr/bin/git"
+            let git = [commandLineToolsGit, xcodeGit, "/usr/bin/git"].first {
+                FileManager.default.isExecutableFile(atPath: $0)
+            }
+            process.executableURL = URL(fileURLWithPath: try XCTUnwrap(git))
+            process.arguments = ["-C", main.path, "-c", "user.name=DevBar Test", "-c", "user.email=fixture@example.invalid",
+                                 "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"] + args
+            process.standardOutput = FileHandle.nullDevice
+            let stderr = Pipe()
+            process.standardError = stderr
+            try process.run()
+            let message = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw NSError(domain: "Git fixture", code: Int(process.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: "\(args): \(message)"])
+            }
+        }
+        try git("init", "--initial-branch=main")
+        try git("commit", "--allow-empty", "-m", "fixture")
+        try git("worktree", "add", "-b", "ui-fixture", branch.path)
+        let fixture = Self.museCubeConfiguration.replacingOccurrences(of: "\"/tmp\"", with: "\"\(main.path)\"")
+        let app = try launch(configurationJSON: fixture)
+        if !app.windows.firstMatch.waitForExistence(timeout: 2) {
+            app.typeKey("n", modifierFlags: .command)
+        }
+        let checkout = app.buttons.matching(NSPredicate(
+            format: "identifier == %@", "worktree.target.\(branch.resolvingSymlinksInPath().path)"
+        )).firstMatch
+        guard checkout.waitForExistence(timeout: 5) else {
+            return XCTFail("Worktree 目录行未出现。\n\(app.debugDescription)")
+        }
+        checkout.click()
+        let configure = app.buttons["worktree.configure"]
+        XCTAssertTrue(configure.waitForExistence(timeout: 3))
+        configure.click()
+        let noPorts = app.checkBoxes["无监听端口"]
+        XCTAssertTrue(noPorts.waitForExistence(timeout: 3))
+        noPorts.click()
+        app.buttons["保存配置"].click()
+        XCTAssertTrue(app.staticTexts["配置已保存。"].waitForExistence(timeout: 3))
+        app.buttons["完成配置"].click()
+        let start = app.buttons["启动 Web"]
+        XCTAssertTrue(start.waitForExistence(timeout: 3))
+        start.click()
+        let stop = app.buttons["停止 Web"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 3))
+        stop.click()
+        XCTAssertTrue(start.waitForExistence(timeout: 3))
+        app.buttons["查看 Web 日志"].click()
+        XCTAssertTrue(app.descendants(matching: .any)["logs.window"].waitForExistence(timeout: 3))
+    }
+
     private func launch(configurationJSON: String) throws -> XCUIApplication {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("DevBarUITests-\(UUID().uuidString)", isDirectory: true)
@@ -159,7 +221,7 @@ final class MenuBarFlowUITests: XCTestCase {
         try Data(configurationJSON.utf8).write(to: configURL)
 
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-testing"]
+        app.launchArguments = ["--ui-testing", "-ApplePersistenceIgnoreState", "YES"]
         app.launchEnvironment["DEVBAR_TEST_ROOT"] = root.path
         app.launchEnvironment["DEVBAR_TEST_CONFIG"] = configURL.path
         app.launch()

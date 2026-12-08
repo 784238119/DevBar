@@ -56,7 +56,7 @@ final class AppStateTests: XCTestCase {
             iconSymbol: first.iconSymbol,
             tintHex: first.tintHex,
             environment: first.environment,
-            services: first.services
+            services: workspace().services
         )
         let supervisor = FakeSupervisor()
         let appState = makeAppState(
@@ -73,6 +73,52 @@ final class AppStateTests: XCTestCase {
         let stoppedWorkspaces = await supervisor.stoppedWorkspaceIDs()
         XCTAssertEqual(startedWorkspaces, [first.id, second.id])
         XCTAssertEqual(stoppedWorkspaces, [first.id, second.id])
+    }
+
+    func testStopCancelsDefaultStartWaitingForPortResolution() async throws {
+        let workspace = workspace()
+        let gate = ConfigurationEventGate()
+        let supervisor = FakeSupervisor()
+        let appState = AppState(
+            configurationStore: FakeConfigurationStore(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor, shellEnvironment: FakeShellEnvironment(result: .success([:])),
+            logs: FakeLogs(warnings: []), resolveHealthPort: { _ in await gate.wait(); return 3000 }
+        )
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+        let serviceID = workspace.services[0].id
+        let start = Task { await appState.start(serviceID: serviceID, workspaceID: workspace.id) }
+        await gate.waitUntilEntered()
+        await appState.stop(serviceID: serviceID)
+        await gate.release()
+        _ = await start.value
+        let launched = await supervisor.startedServiceIDs()
+        XCTAssertTrue(launched.isEmpty)
+    }
+
+    func testBulkStartOnlyLaunchesServicesSelectedBeforePortResolution() async throws {
+        var workspace = workspace()
+        let initiallyRunning = ServiceConfig(name: "API", workingDirectory: .relative("."), command: "echo api")
+        workspace.services.append(initiallyRunning)
+        let workspaceID = workspace.id
+        let eligibleID = workspace.services[0].id
+        let gate = ConfigurationEventGate()
+        let supervisor = FakeSupervisor()
+        let appState = AppState(
+            configurationStore: FakeConfigurationStore(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor, shellEnvironment: FakeShellEnvironment(result: .success([:])),
+            logs: FakeLogs(warnings: []), resolveHealthPort: { _ in await gate.wait(); return 3000 }
+        )
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+        await supervisor.emit(.init(workspaceID: workspaceID, serviceID: initiallyRunning.id, state: .running(runID: UUID())))
+        try await waitUntil { appState.hasActiveServices }
+        let start = Task { await appState.startAll(workspaceID: workspaceID) }
+        await gate.waitUntilEntered()
+        await supervisor.emit(.init(workspaceID: workspaceID, serviceID: initiallyRunning.id, state: .stopped))
+        try await waitUntil { !appState.hasActiveServices }
+        await gate.release()
+        _ = await start.value
+        let launched = await supervisor.startedServiceIDs()
+        XCTAssertEqual(launched, [eligibleID])
     }
 
     func testRunningServiceLocksWorkspaceEditsAndRequiresQuitConfirmation() async throws {
@@ -514,10 +560,12 @@ private actor FakeSupervisor: ProcessSupervising {
     private var eventContinuations: [UUID: AsyncStream<SupervisedServiceRuntimeEvent>.Continuation] = [:]
     private var stateHistory: [ServiceRuntime] = []
     private var starts: [UUID] = []
+    private var startedServices: [UUID] = []
     private var stops: [UUID] = []
 
     func start(service: ServiceConfig, workspace: WorkspaceConfig, preferences _: PreferencesConfig) {
         starts.append(workspace.id)
+        startedServices.append(service.id)
         emit(.init(workspaceID: workspace.id, serviceID: service.id, state: .running(runID: UUID())))
     }
 
@@ -562,6 +610,7 @@ private actor FakeSupervisor: ProcessSupervising {
     }
 
     func startedWorkspaceIDs() -> [UUID] { starts }
+    func startedServiceIDs() -> [UUID] { startedServices }
     func stoppedWorkspaceIDs() -> [UUID] { stops }
 
     private func removeStateContinuation(_ id: UUID) { stateContinuations[id] = nil }

@@ -3,6 +3,8 @@ import SwiftUI
 
 struct SettingsRootView: View {
     @Bindable var viewModel: SettingsViewModel
+    let appState: AppState
+    let openLogs: (UUID) -> Void
     let presentationPreferences: AppPresentationPreferences
     let updateController: AppUpdateController
     let mcpService: MCPServiceController?
@@ -170,7 +172,9 @@ struct SettingsRootView: View {
     private var workspaceContent: some View {
         Group {
             if let workspaceID = viewModel.selectedWorkspaceID {
-                WorkspaceSettingsView(viewModel: viewModel, workspaceID: workspaceID)
+                WorkspaceSettingsView(viewModel: viewModel, workspaceID: workspaceID,
+                                      appState: appState, openLogs: openLogs)
+                    .id(workspaceID)
             } else {
                 emptyState
             }

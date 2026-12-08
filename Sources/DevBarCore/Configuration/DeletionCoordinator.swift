@@ -80,23 +80,13 @@ public actor DeletionCoordinator {
         from originalConfiguration: AppConfig
     ) async throws -> ConfigurationDeletionResult {
         let proposedConfiguration = try removing(target, from: originalConfiguration)
-        let logsRootURL = paths.logsRootURL(for: originalConfiguration.preferences)
-        let logTarget = try resolveLogTarget(for: target, logsRootURL: logsRootURL)
-
         let logsRecovery: DeletedLogsRecovery
-        switch try inspectLogTarget(logTarget, for: target, logsRootURL: logsRootURL) {
-        case .missing:
-            logsRecovery = .noLogDirectoryExisted
-        case .directory:
-            do {
-                try await trasher.moveToTrash(logTarget)
-                logsRecovery = .recoverableFromTrash
-            } catch {
-                return .trashFailed(
-                    originalConfiguration: originalConfiguration,
-                    message: "Logs were not moved to Trash, so DevBar kept the configuration unchanged. \(error.localizedDescription)"
-                )
-            }
+        do {
+            let count = try await prepareConfigurationChanges(from: originalConfiguration, to: proposedConfiguration)
+            logsRecovery = count > 0 ? .recoverableFromTrash : .noLogDirectoryExisted
+        } catch let error as DeletionCoordinatorError {
+            guard case .trashFailed = error else { throw error }
+            return .trashFailed(originalConfiguration: originalConfiguration, message: error.localizedDescription)
         }
 
         do {
@@ -127,7 +117,7 @@ public actor DeletionCoordinator {
         from originalConfiguration: AppConfig,
         to proposedConfiguration: AppConfig
     ) async throws -> Int {
-        let targets = deletionTargets(from: originalConfiguration, to: proposedConfiguration)
+        let targets = await deletionTargets(from: originalConfiguration, to: proposedConfiguration)
         var movedItemCount = 0
         for target in targets {
             do {
@@ -142,6 +132,12 @@ public actor DeletionCoordinator {
                     throw DeletionCoordinatorError.trashFailed(
                         recoverableItemCount: movedItemCount,
                         message: message
+                    )
+                }
+                if movedItemCount > 0 {
+                    throw DeletionCoordinatorError.trashFailed(
+                        recoverableItemCount: movedItemCount,
+                        message: error.localizedDescription
                     )
                 }
                 throw error
@@ -199,6 +195,7 @@ public actor DeletionCoordinator {
                 throw DeletionCoordinatorError.serviceNotFound(serviceID)
             }
             proposed.workspaces[workspaceIndex].services.remove(at: serviceIndex)
+            proposed.workspaces[workspaceIndex].removeOrphanedWorktreeOverrides()
         }
         return proposed
     }
@@ -206,7 +203,7 @@ public actor DeletionCoordinator {
     private func deletionTargets(
         from originalConfiguration: AppConfig,
         to proposedConfiguration: AppConfig
-    ) -> [ConfigurationDeletionTarget] {
+    ) async -> [ConfigurationDeletionTarget] {
         let proposedWorkspaceIDs = Set(proposedConfiguration.workspaces.map(\.id))
         var targets: [ConfigurationDeletionTarget] = []
 
@@ -219,8 +216,20 @@ public actor DeletionCoordinator {
                 continue
             }
             let proposedServiceIDs = Set(proposedWorkspace.services.map(\.id))
-            for service in workspace.services where !proposedServiceIDs.contains(service.id) {
+            let removedServices = workspace.services.filter { !proposedServiceIDs.contains($0.id) }
+            guard !removedServices.isEmpty else { continue }
+            let history = await LogStore.worktreeLogPaths(for: workspace, root: paths.logsRootURL(for: originalConfiguration.preferences))
+            for service in removedServices {
                 targets.append(.service(workspaceID: workspace.id, serviceID: service.id))
+                let configuredPaths = (workspace.worktreeOverrides ?? [:]).compactMap { path, overrides in
+                    overrides[service.id.uuidString] == nil ? nil : path
+                }
+                for path in Set(configuredPaths).union(history.values).sorted() {
+                    let instance = WorktreeTarget.instanceID(workspaceID: workspace.id, serviceID: service.id, path: path)
+                    if workspace.worktreeOverrides?[path]?[service.id.uuidString] != nil || history[instance] == path {
+                        targets.append(.service(workspaceID: workspace.id, serviceID: instance))
+                    }
+                }
             }
         }
         return targets

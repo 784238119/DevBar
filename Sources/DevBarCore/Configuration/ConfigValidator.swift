@@ -147,6 +147,11 @@ public struct ConfigValidator {
         }
         validateEnvironment(service.environment, at: "\(path).environment", issues: &issues)
         validateHealthCheck(service.healthCheck, at: "\(path).healthCheck", issues: &issues)
+        if let ports = service.listeningPorts,
+           Set(ports).count != ports.count || !ports.allSatisfy({ (1...65535).contains($0) }) {
+            issues.append(.init(path: "\(path).listeningPorts", code: .invalidTCPPort,
+                                message: "TCP 监听端口需在 1 到 65535 之间且不能重复。"))
+        }
     }
 
     private func validateEnvironment(_ entries: [EnvironmentEntry], at path: String, issues: inout [ValidationIssue]) {

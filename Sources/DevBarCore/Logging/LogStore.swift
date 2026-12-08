@@ -37,6 +37,7 @@ public enum LogStoreError: Error, Equatable, Sendable, LocalizedError {
 /// The UI-facing log store. Both memory and disk receive the same terminal-sanitized
 /// command output. Environment dictionaries and launch requests never enter this API.
 public actor LogStore {
+    private static let worktreePathFilename = ".worktree-path"
     /// Supports the configurable log viewer limit: memory retains at most the most
     /// recent 10,000 output lines while rotating files remain the full history source.
     public static let defaultMaximumEntries = 10_000
@@ -103,6 +104,12 @@ public actor LogStore {
     /// open file descriptors, so dropping the cache safely applies the new policy to
     /// the next append without interrupting existing processes.
     public func configure(logDirectory: String, logFileSizeMiB: Int, fileCount: Int, retentionDays: Int) throws {
+        try configure(logDirectory: logDirectory, logFileSizeMiB: logFileSizeMiB, fileCount: fileCount,
+                      retentionDays: retentionDays, performCleanup: true)
+    }
+
+    private func configure(logDirectory: String, logFileSizeMiB: Int, fileCount: Int, retentionDays: Int,
+                           performCleanup: Bool) throws {
         guard (1...100).contains(logFileSizeMiB), (1...10).contains(fileCount),
               PreferencesConfig.logRetentionDaysRange.contains(retentionDays) else {
             throw RotatingLogWriterError.invalidConfiguration
@@ -120,7 +127,7 @@ public actor LogStore {
                 || self.fileCount != fileCount
                 || self.retentionDays != retentionDays
                 || logsRootURL != requestedRoot else {
-            try cleanupExpiredLogsIfNeeded(force: false)
+            if performCleanup { try cleanupExpiredLogsIfNeeded(force: false) }
             return
         }
         logsRootURL = requestedRoot
@@ -131,7 +138,7 @@ public actor LogStore {
         writers.removeAll()
         locations.removeAll()
         loadedHistory.removeAll()
-        try cleanupExpiredLogsIfNeeded(force: true)
+        if performCleanup { try cleanupExpiredLogsIfNeeded(force: true) }
     }
 
     /// Call this before a Runner is launched. Unlike append failures, initialization
@@ -142,6 +149,75 @@ public actor LogStore {
         } catch {
             throw LogStoreError.initializationFailed(error.localizedDescription)
         }
+    }
+
+    public func recordWorktreeLogPath(workspaceID: UUID, instanceID: UUID, path: String) async {
+        let directory = serviceDirectory(workspaceID: workspaceID, serviceID: instanceID)
+        guard Self.safeDirectory(logsRootURL),
+              Self.safeDirectory(directory.deletingLastPathComponent()),
+              Self.safeDirectory(directory) else { return }
+        do {
+            try Data(path.utf8).write(to: directory.appendingPathComponent(Self.worktreePathFilename), options: .atomic)
+        } catch {
+            emitWarning(serviceID: instanceID, kind: .write, message: error.localizedDescription)
+        }
+    }
+
+    public func worktreeLogPaths(in configuration: AppConfig) async -> [UUID: String] {
+        let preferences = configuration.preferences
+        do {
+            try configure(logDirectory: preferences.logDirectory, logFileSizeMiB: preferences.logFileSizeMiB,
+                          fileCount: preferences.logFileCount, retentionDays: preferences.logRetentionDays,
+                          performCleanup: false)
+        } catch {
+            return [:]
+        }
+        let root = logsRootURL
+        var paths: [UUID: String] = [:]
+        for workspace in configuration.workspaces {
+            paths.merge(await Self.worktreeLogPaths(for: workspace, root: root)) { _, path in path }
+        }
+        return paths
+    }
+
+    static func worktreeLogPaths(for workspace: WorkspaceConfig, root: URL) async -> [UUID: String] {
+        let directory = root.appendingPathComponent(workspace.id.uuidString.lowercased(), isDirectory: true)
+        guard safeDirectory(root), safeDirectory(directory),
+              let entries = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+              ) else { return [:] }
+
+        let defaultIDs = Set(workspace.services.map(\.id))
+        var paths: [UUID: String] = [:]
+        var unmarked: Set<UUID> = []
+        for entry in entries {
+            guard let id = UUID(uuidString: entry.lastPathComponent),
+                  !defaultIDs.contains(id), safeDirectory(entry) else { continue }
+            let marker = entry.appendingPathComponent(worktreePathFilename)
+            if let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+               values.isRegularFile == true, values.isSymbolicLink != true,
+               let size = values.fileSize, size <= 4096,
+               let path = try? String(contentsOf: marker, encoding: .utf8), path.hasPrefix("/"),
+               defaultIDs.contains(where: { WorktreeTarget.instanceID(workspaceID: workspace.id, serviceID: $0, path: path) == id }) {
+                paths[id] = path
+            } else {
+                unmarked.insert(id)
+            }
+        }
+        if !unmarked.isEmpty {
+            for target in await WorktreeTarget.discover(workspace) {
+                for serviceID in defaultIDs {
+                    let id = WorktreeTarget.instanceID(workspaceID: workspace.id, serviceID: serviceID, path: target.path)
+                    if unmarked.contains(id) { paths[id] = target.path }
+                }
+            }
+        }
+        return paths
+    }
+
+    private static func safeDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+        return values.isDirectory == true && values.isSymbolicLink != true
     }
 
     /// Sanitizes decoded output once, then persists and displays the same text.
