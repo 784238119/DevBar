@@ -12,6 +12,7 @@ struct WorkspaceCardView: View {
     let startAll: () -> Void
     let stopAll: () -> Void
     let restartService: ((UUID) -> Void)?
+    let startWithPort: ((UUID) -> Void)?
     let allowsStart: Bool
     let disabledLogs: Set<UUID>
 
@@ -27,6 +28,7 @@ struct WorkspaceCardView: View {
         startAll: @escaping () -> Void,
         stopAll: @escaping () -> Void,
         restartService: ((UUID) -> Void)? = nil,
+        startWithPort: ((UUID) -> Void)? = nil,
         allowsStart: Bool = true,
         disabledLogs: Set<UUID> = []
     ) {
@@ -38,6 +40,7 @@ struct WorkspaceCardView: View {
         self.startAll = startAll
         self.stopAll = stopAll
         self.restartService = restartService
+        self.startWithPort = startWithPort
         self.allowsStart = allowsStart
         self.disabledLogs = disabledLogs
         _isExpanded = State(initialValue: initiallyExpanded)
@@ -133,6 +136,10 @@ struct WorkspaceCardView: View {
                             if let restartService {
                                 Button("重启服务") { restartService(service.id) }
                             }
+                            if let startWithPort {
+                                Button("指定端口启动…") { startWithPort(service.id) }
+                                    .disabled(!allowsStart || isActive(states[service.id] ?? .stopped))
+                            }
                         }
                         if index < workspace.services.count - 1 {
                             Divider()
@@ -152,5 +159,12 @@ struct WorkspaceCardView: View {
         .shadow(color: DevBarTheme.surfaceShadow.opacity(0.72), radius: 16, y: 7)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.\(workspace.id.uuidString)")
+    }
+
+    private func isActive(_ state: ServiceState) -> Bool {
+        switch state {
+        case .starting, .running, .ready, .unready, .stopping: true
+        case .stopped, .failed: false
+        }
     }
 }

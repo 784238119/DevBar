@@ -66,6 +66,13 @@ public struct WorkspaceConfig: Codable, Equatable, Identifiable, Sendable {
         self.worktreeOverrides = remaining.isEmpty ? nil : remaining
     }
 
+    mutating func removeWorktreeOverride(at path: String) {
+        worktreeOverrides?[path] = nil
+        if worktreeOverrides?.isEmpty == true {
+            worktreeOverrides = nil
+        }
+    }
+
     public init(
         id: UUID = UUID(),
         name: String,
@@ -94,6 +101,8 @@ public struct ServiceConfig: Codable, Equatable, Identifiable, Sendable {
     public var environment: [EnvironmentEntry]
     public var healthCheck: HealthCheckConfig
     public var listeningPorts: [Int]?
+    public var mutualExclusionGroup: String?
+    public var portEnvironmentVariable: String?
 
     public init(
         id: UUID = UUID(),
@@ -103,7 +112,9 @@ public struct ServiceConfig: Codable, Equatable, Identifiable, Sendable {
         includeInStartAll: Bool = true,
         environment: [EnvironmentEntry] = [],
         healthCheck: HealthCheckConfig = .none,
-        listeningPorts: [Int]? = nil
+        listeningPorts: [Int]? = nil,
+        mutualExclusionGroup: String? = nil,
+        portEnvironmentVariable: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -113,6 +124,18 @@ public struct ServiceConfig: Codable, Equatable, Identifiable, Sendable {
         self.environment = environment
         self.healthCheck = healthCheck
         self.listeningPorts = listeningPorts
+        self.mutualExclusionGroup = mutualExclusionGroup
+        self.portEnvironmentVariable = portEnvironmentVariable
+    }
+
+    public var effectiveMutualExclusionGroup: String? {
+        let value = mutualExclusionGroup?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+
+    public var effectivePortEnvironmentVariable: String {
+        let value = portEnvironmentVariable?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? "PORT" : value
     }
 }
 

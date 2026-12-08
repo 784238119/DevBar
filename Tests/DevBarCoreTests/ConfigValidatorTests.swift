@@ -87,6 +87,33 @@ final class ConfigValidatorTests: XCTestCase {
         XCTAssertEqual(issues.map(\.code), [.invalidPreferenceRange])
     }
 
+    func testRejectsInvalidPortEnvironmentVariablesInServiceAndWorktreeRules() {
+        var config = validConfig()
+        let service = config.workspaces[0].services[0]
+        config.workspaces[0].services[0].portEnvironmentVariable = "1PORT"
+        let invalidRule = WorktreeServiceOverride(
+            ports: [3000],
+            command: nil,
+            relativeDirectory: nil,
+            environment: [],
+            healthCheck: .none,
+            portEnvironmentVariable: "BAD-PORT"
+        )
+        config.workspaces[0].worktreeRules = [service.id.uuidString: invalidRule]
+        config.workspaces[0].worktreeOverrides = [
+            "/tmp/worktree": [service.id.uuidString: invalidRule]
+        ]
+
+        let issues = ConfigValidator(fileManager: .default).validate(config)
+
+        XCTAssertEqual(issues.map(\.code), Array(repeating: .invalidPortEnvironmentVariable, count: 3))
+        XCTAssertEqual(issues.map(\.path), [
+            "workspaces[0].services[0].portEnvironmentVariable",
+            "workspaces[0].worktreeRules[\(service.id.uuidString)].portEnvironmentVariable",
+            "workspaces[0].worktreeOverrides[/tmp/worktree][\(service.id.uuidString)].portEnvironmentVariable"
+        ])
+    }
+
     func testValidConfigurationHasNoIssues() {
         XCTAssertTrue(ConfigValidator(fileManager: .default).validate(validConfig()).isEmpty)
     }

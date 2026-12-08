@@ -183,6 +183,7 @@ final class MenuBarFlowUITests: XCTestCase {
         let fixture = Self.museCubeConfiguration
             .replacingOccurrences(of: "\"/tmp\"", with: "\"\(main.path)\"")
             .replacingOccurrences(of: "npm run dev", with: "echo worktree fixture; exec /bin/sleep 60")
+            .replacingOccurrences(of: "\"includeInStartAll\": true", with: "\"includeInStartAll\": false")
         let app = try launch(configurationJSON: fixture)
         let checkout = app.buttons.matching(NSPredicate(
             format: "identifier == %@", "worktree.target.\(branch.resolvingSymlinksInPath().path)"

@@ -121,6 +121,540 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(launched, [eligibleID])
     }
 
+    func testWorktreeStartInheritsServiceConfigurationWithoutRule() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("branch")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git(["init", "--initial-branch=main"], at: main)
+        try git(["commit", "--allow-empty", "-m", "fixture"], at: main)
+        try git(["worktree", "add", "-b", "feature", branch.path], at: main)
+
+        let port = try XCTUnwrap((51_100..<52_100).first(where: { WorktreeTarget.portIsFree($0) }))
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "echo inherited",
+            environment: [.init(key: "MODE", value: "worktree")],
+            healthCheck: .tcp(host: "127.0.0.1", port: port),
+            listeningPorts: [port]
+        )
+        let workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: main.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [.init(key: "WORKSPACE_VALUE", value: "yes")],
+            services: [service]
+        )
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        try await appState.startWorktree(
+            workspaceID: workspace.id,
+            path: WorktreeTarget.canonical(branch.path),
+            serviceID: service.id
+        )
+
+        let launches = await supervisor.startedConfigurations()
+        XCTAssertEqual(launches.count, 1)
+        XCTAssertEqual(launches[0].command, service.command)
+        XCTAssertEqual(launches[0].environment, service.environment)
+        XCTAssertEqual(launches[0].workingDirectory, .relative("."))
+        XCTAssertEqual(launches[0].healthCheck, service.healthCheck)
+        XCTAssertEqual(launches[0].listeningPorts, service.listeningPorts)
+    }
+
+    func testMutualExclusionGroupAutomaticallyStopsRunningMember() async throws {
+        var workspace = workspace()
+        let first = ServiceConfig(
+            name: "First",
+            workingDirectory: .relative("."),
+            command: "echo first",
+            mutualExclusionGroup: "shared"
+        )
+        let second = ServiceConfig(
+            name: "Second",
+            workingDirectory: .relative("."),
+            command: "echo second",
+            mutualExclusionGroup: "shared"
+        )
+        workspace.services = [first, second]
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        let firstError = await appState.start(serviceID: first.id, workspaceID: workspace.id)
+        try await waitUntil { appState.hasActiveServices }
+        let secondError = await appState.start(serviceID: second.id, workspaceID: workspace.id)
+
+        XCTAssertNil(firstError)
+        XCTAssertNil(secondError)
+        let stoppedServiceIDs = await supervisor.stoppedServiceIDs()
+        let startedServiceIDs = await supervisor.startedServiceIDs()
+        XCTAssertEqual(stoppedServiceIDs, [first.id])
+        XCTAssertEqual(startedServiceIDs, [first.id, second.id])
+    }
+
+    func testMutualExclusionRejectsTwoGroupMembersInOneBatch() async throws {
+        var workspace = workspace()
+        workspace.services = [
+            ServiceConfig(
+                name: "First",
+                workingDirectory: .relative("."),
+                command: "echo first",
+                mutualExclusionGroup: "shared"
+            ),
+            ServiceConfig(
+                name: "Second",
+                workingDirectory: .relative("."),
+                command: "echo second",
+                mutualExclusionGroup: "shared"
+            )
+        ]
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        let error = await appState.startAll(workspaceID: workspace.id)
+
+        XCTAssertTrue(error?.localizedDescription.contains("互斥组") == true)
+        let startedServiceIDs = await supervisor.startedServiceIDs()
+        XCTAssertTrue(startedServiceIDs.isEmpty)
+    }
+
+    func testOneTimePortUpdatesLaunchEnvironmentAndHealthWithoutPersisting() async throws {
+        let port = try XCTUnwrap((50_000..<51_000).first(where: { WorktreeTarget.portIsFree($0) }))
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "echo web",
+            healthCheck: .tcp(host: "127.0.0.1", port: 3000),
+            portEnvironmentVariable: "APP_PORT"
+        )
+        let workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: "/tmp",
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        let store = FakeConfigurationStore(result: .success(config(workspaces: [workspace])))
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(configuration: store, supervisor: supervisor)
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        let error = await appState.start(serviceID: service.id, workspaceID: workspace.id, port: port)
+
+        XCTAssertNil(error)
+        let configurations = await supervisor.startedConfigurations()
+        let launch = try XCTUnwrap(configurations.first)
+        XCTAssertEqual(launch.environment, [.init(key: "APP_PORT", value: String(port))])
+        XCTAssertEqual(launch.healthCheck, .tcp(host: "127.0.0.1", port: port))
+        XCTAssertEqual(launch.listeningPorts, [port])
+        let savedConfigurations = await store.savedConfigurations()
+        XCTAssertTrue(savedConfigurations.isEmpty)
+        XCTAssertEqual(appState.config.workspaces[0].services[0], service)
+    }
+
+    func testOneTimePortKeepsRemoteTCPHealthCheckUnchanged() async throws {
+        let port = try XCTUnwrap((53_300..<54_300).first(where: { WorktreeTarget.portIsFree($0) }))
+        let remoteHealth = HealthCheckConfig.tcp(host: "remote-service.invalid", port: 3000)
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "echo web",
+            healthCheck: remoteHealth,
+            portEnvironmentVariable: "APP_PORT"
+        )
+        let workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: "/tmp",
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        let error = await appState.start(serviceID: service.id, workspaceID: workspace.id, port: port)
+
+        XCTAssertNil(error)
+        let configurations = await supervisor.startedConfigurations()
+        let launch = try XCTUnwrap(configurations.first)
+        XCTAssertEqual(launch.healthCheck, remoteHealth)
+        XCTAssertEqual(launch.listeningPorts, [port])
+        XCTAssertEqual(launch.environment, [.init(key: "APP_PORT", value: String(port))])
+    }
+
+    func testOneTimePortOverridesWorktreeConfigurationWithoutPersisting() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("branch")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git(["init", "--initial-branch=main"], at: main)
+        try git(["commit", "--allow-empty", "-m", "fixture"], at: main)
+        try git(["worktree", "add", "-b", "feature", branch.path], at: main)
+
+        let ports = (52_100..<53_200).filter { WorktreeTarget.portIsFree($0) }
+        XCTAssertGreaterThanOrEqual(ports.count, 2)
+        let inheritedPort = try XCTUnwrap(ports.first)
+        let launchPort = try XCTUnwrap(ports.dropFirst().first)
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "echo inherited",
+            environment: [.init(key: "APP_PORT", value: String(inheritedPort))],
+            healthCheck: .tcp(host: "127.0.0.1", port: inheritedPort),
+            listeningPorts: [inheritedPort],
+            portEnvironmentVariable: "APP_PORT"
+        )
+        let workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: main.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        let store = FakeConfigurationStore(result: .success(config(workspaces: [workspace])))
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(configuration: store, supervisor: supervisor)
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        try await appState.startWorktree(
+            workspaceID: workspace.id,
+            path: WorktreeTarget.canonical(branch.path),
+            serviceID: service.id,
+            port: launchPort
+        )
+
+        let configurations = await supervisor.startedConfigurations()
+        let launch = try XCTUnwrap(configurations.first)
+        XCTAssertEqual(launch.healthCheck, .tcp(host: "127.0.0.1", port: launchPort))
+        XCTAssertEqual(launch.listeningPorts, [launchPort])
+        XCTAssertEqual(launch.environment.last(where: { $0.key == "APP_PORT" })?.value, String(launchPort))
+        let savedConfigurations = await store.savedConfigurations()
+        XCTAssertTrue(savedConfigurations.isEmpty)
+        XCTAssertEqual(appState.config.workspaces[0].services[0], service)
+    }
+
+    func testMutualExclusionStopFailureDoesNotStartNextMember() async throws {
+        let first = ServiceConfig(
+            name: "First",
+            workingDirectory: .relative("."),
+            command: "echo first",
+            mutualExclusionGroup: "shared"
+        )
+        let second = ServiceConfig(
+            name: "Second",
+            workingDirectory: .relative("."),
+            command: "echo second",
+            mutualExclusionGroup: "shared"
+        )
+        let workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: "/tmp",
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [first, second]
+        )
+        let supervisor = FakeSupervisor(failingStopIDs: [first.id])
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        let firstError = await appState.start(serviceID: first.id, workspaceID: workspace.id)
+        XCTAssertNil(firstError)
+        try await waitUntil { appState.hasActiveServices }
+        let secondError = await appState.start(serviceID: second.id, workspaceID: workspace.id)
+
+        XCTAssertTrue(secondError?.localizedDescription.contains("停止失败") == true)
+        let startedServiceIDs = await supervisor.startedServiceIDs()
+        XCTAssertEqual(startedServiceIDs, [first.id])
+    }
+
+    func testMutualExclusionGroupsDoNotCrossWorkspaceBoundaries() async throws {
+        let firstService = ServiceConfig(
+            name: "First",
+            workingDirectory: .relative("."),
+            command: "echo first",
+            mutualExclusionGroup: "shared"
+        )
+        let secondService = ServiceConfig(
+            name: "Second",
+            workingDirectory: .relative("."),
+            command: "echo second",
+            mutualExclusionGroup: "shared"
+        )
+        let firstWorkspace = WorkspaceConfig(
+            name: "First Workspace",
+            rootDirectory: "/tmp",
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [firstService]
+        )
+        let secondWorkspace = WorkspaceConfig(
+            name: "Second Workspace",
+            rootDirectory: "/tmp",
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [secondService]
+        )
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [firstWorkspace, secondWorkspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        let firstError = await appState.start(serviceID: firstService.id, workspaceID: firstWorkspace.id)
+        XCTAssertNil(firstError)
+        try await waitUntil { appState.hasActiveServices }
+        let secondError = await appState.start(serviceID: secondService.id, workspaceID: secondWorkspace.id)
+
+        XCTAssertNil(secondError)
+        let stoppedServiceIDs = await supervisor.stoppedServiceIDs()
+        let startedServiceIDs = await supervisor.startedServiceIDs()
+        XCTAssertTrue(stoppedServiceIDs.isEmpty)
+        XCTAssertEqual(startedServiceIDs, [firstService.id, secondService.id])
+    }
+
+    func testRemovedWorktreeStopsServiceRemovesOverrideAndTrashesLogs() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("branch")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git(["init", "--initial-branch=main"], at: main)
+        try git(["commit", "--allow-empty", "-m", "fixture"], at: main)
+        try git(["worktree", "add", "-b", "feature", branch.path], at: main)
+
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "echo web",
+            listeningPorts: []
+        )
+        let branchPath = WorktreeTarget.canonical(branch.path)
+        var workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: main.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        workspace.worktreeOverrides = [
+            branchPath: [
+                service.id.uuidString: WorktreeServiceOverride(
+                    ports: [],
+                    command: nil,
+                    relativeDirectory: nil,
+                    environment: [],
+                    healthCheck: .none
+                )
+            ]
+        ]
+        let store = FakeConfigurationStore(result: .success(config(workspaces: [workspace])))
+        let logs = FakeLogs(warnings: [])
+        let supervisor = FakeSupervisor()
+        let trasher = FakeWorktreeLogTrasher()
+        let appState = AppState(
+            configurationStore: store,
+            supervisor: supervisor,
+            shellEnvironment: FakeShellEnvironment(result: .success([:])),
+            logs: logs,
+            worktreeLogTrasher: trasher,
+            startsImmediately: false
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        try await appState.startWorktree(
+            workspaceID: workspace.id,
+            path: branchPath,
+            serviceID: service.id
+        )
+        let instanceID = WorktreeTarget.instanceID(
+            workspaceID: workspace.id,
+            serviceID: service.id,
+            path: branchPath
+        )
+        try await waitUntil { appState.worktreeInstancePaths[instanceID] == branchPath }
+        try git(["worktree", "remove", branch.path], at: main)
+
+        await appState.reconcileRemovedWorktrees()
+
+        let stoppedServiceIDs = await supervisor.stoppedServiceIDs()
+        XCTAssertEqual(stoppedServiceIDs, [instanceID])
+        XCTAssertNil(appState.config.workspaces[0].worktreeOverrides)
+        XCTAssertNil(appState.worktreeInstancePaths[instanceID])
+        XCTAssertNil(appState.worktreeLogPaths[instanceID])
+        XCTAssertNil(appState.serviceStates[instanceID])
+        let savedConfigurations = await store.savedConfigurations()
+        XCTAssertEqual(savedConfigurations.count, 1)
+        XCTAssertNil(savedConfigurations[0].workspaces[0].worktreeOverrides)
+        let trashCalls = await trasher.calls()
+        XCTAssertEqual(trashCalls, [
+            .init(workspaceID: workspace.id, serviceIDs: [service.id], path: branchPath)
+        ])
+    }
+
+    func testRemovedWorktreeStopFailureKeepsConfigurationAndLogs() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("branch")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git(["init", "--initial-branch=main"], at: main)
+        try git(["commit", "--allow-empty", "-m", "fixture"], at: main)
+        try git(["worktree", "add", "-b", "feature", branch.path], at: main)
+
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "echo web",
+            listeningPorts: []
+        )
+        let branchPath = WorktreeTarget.canonical(branch.path)
+        var workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: main.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        workspace.worktreeOverrides = [
+            branchPath: [
+                service.id.uuidString: WorktreeServiceOverride(
+                    ports: [],
+                    command: nil,
+                    relativeDirectory: nil,
+                    environment: [],
+                    healthCheck: .none
+                )
+            ]
+        ]
+        let actualInstanceID = WorktreeTarget.instanceID(
+            workspaceID: workspace.id,
+            serviceID: service.id,
+            path: branchPath
+        )
+        let store = FakeConfigurationStore(result: .success(config(workspaces: [workspace])))
+        let supervisor = FakeSupervisor(failingStopIDs: [actualInstanceID])
+        let trasher = FakeWorktreeLogTrasher()
+        let appState = AppState(
+            configurationStore: store,
+            supervisor: supervisor,
+            shellEnvironment: FakeShellEnvironment(result: .success([:])),
+            logs: FakeLogs(warnings: []),
+            worktreeLogTrasher: trasher,
+            startsImmediately: false
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+        try await appState.startWorktree(
+            workspaceID: workspace.id,
+            path: branchPath,
+            serviceID: service.id
+        )
+        try await waitUntil { appState.worktreeInstancePaths[actualInstanceID] == branchPath }
+        try git(["worktree", "remove", branch.path], at: main)
+
+        await appState.reconcileRemovedWorktrees()
+
+        XCTAssertNotNil(appState.config.workspaces[0].worktreeOverrides?[branchPath])
+        XCTAssertEqual(appState.alert?.kind, .worktreeCleanup)
+        let savedConfigurations = await store.savedConfigurations()
+        XCTAssertTrue(savedConfigurations.isEmpty)
+        let trashCalls = await trasher.calls()
+        XCTAssertTrue(trashCalls.isEmpty)
+    }
+
+    func testWorktreeCleanupDoesNotRunWhenGitListingFails() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("missing-workspace-\(UUID().uuidString)")
+        let removedPath = root.appendingPathComponent("removed").path
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "echo web"
+        )
+        var workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: root.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        workspace.worktreeOverrides = [
+            removedPath: [
+                service.id.uuidString: WorktreeServiceOverride(
+                    ports: [],
+                    command: nil,
+                    relativeDirectory: nil,
+                    environment: [],
+                    healthCheck: .none
+                )
+            ]
+        ]
+        let store = FakeConfigurationStore(result: .success(config(workspaces: [workspace])))
+        let supervisor = FakeSupervisor()
+        let trasher = FakeWorktreeLogTrasher()
+        let appState = AppState(
+            configurationStore: store,
+            supervisor: supervisor,
+            shellEnvironment: FakeShellEnvironment(result: .success([:])),
+            logs: FakeLogs(warnings: []),
+            worktreeLogTrasher: trasher,
+            startsImmediately: false
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        await appState.reconcileRemovedWorktrees()
+
+        XCTAssertNotNil(appState.config.workspaces[0].worktreeOverrides?[removedPath])
+        let savedConfigurations = await store.savedConfigurations()
+        XCTAssertTrue(savedConfigurations.isEmpty)
+        let trashCalls = await trasher.calls()
+        XCTAssertTrue(trashCalls.isEmpty)
+    }
+
     func testRunningServiceLocksWorkspaceEditsAndRequiresQuitConfirmation() async throws {
         let workspace = workspace()
         let supervisor = FakeSupervisor()
@@ -225,7 +759,7 @@ final class AppStateTests: XCTestCase {
 
         await gate.release()
         _ = try? await event.value
-        await start.value
+        _ = await start.value
 
         let startsAfterFailure = await supervisor.startedWorkspaceIDs()
         XCTAssertTrue(startsAfterFailure.isEmpty)
@@ -402,6 +936,28 @@ final class AppStateTests: XCTestCase {
         ZshResolution(path: path, source: .shellEnvironment, warning: nil)
     }
 
+    private func git(_ arguments: [String], at path: URL) throws {
+        let process = Process()
+        let errorPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = [
+            "-C", path.path,
+            "-c", "user.name=DevBar Test",
+            "-c", "user.email=fixture@example.invalid",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "commit.gpgSign=false"
+        ] + arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errorPipe
+        try process.run()
+        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let message = String(decoding: errorData, as: UTF8.self)
+            throw WorktreeError.invalid("git \(arguments.joined(separator: " ")) failed: \(message)")
+        }
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(1),
         _ predicate: @escaping @MainActor () -> Bool
@@ -547,12 +1103,43 @@ private actor FakeShellEnvironment: ShellEnvironmentProviding {
 
 private actor FakeLogs: LogWarningProviding {
     private let suppliedWarnings: [LogStoreWarning]
+    private var recordedWorktreeLogPaths: [UUID: String] = [:]
 
     init(warnings: [LogStoreWarning]) {
         suppliedWarnings = warnings
     }
 
     func warnings() -> [LogStoreWarning] { suppliedWarnings }
+
+    func recordWorktreeLogPath(workspaceID _: UUID, instanceID: UUID, path: String) {
+        recordedWorktreeLogPaths[instanceID] = path
+    }
+
+    func worktreeLogPaths(in _: AppConfig) -> [UUID: String] {
+        recordedWorktreeLogPaths
+    }
+}
+
+private actor FakeWorktreeLogTrasher: WorktreeLogTrashing {
+    struct Call: Equatable, Sendable {
+        let workspaceID: UUID
+        let serviceIDs: [UUID]
+        let path: String
+    }
+
+    private var recordedCalls: [Call] = []
+
+    func trashWorktreeLogs(
+        workspaceID: UUID,
+        serviceIDs: [UUID],
+        path: String,
+        configuration _: AppConfig
+    ) async throws -> Int {
+        recordedCalls.append(Call(workspaceID: workspaceID, serviceIDs: serviceIDs, path: path))
+        return serviceIDs.count
+    }
+
+    func calls() -> [Call] { recordedCalls }
 }
 
 private actor FakeSupervisor: ProcessSupervising {
@@ -561,16 +1148,27 @@ private actor FakeSupervisor: ProcessSupervising {
     private var stateHistory: [ServiceRuntime] = []
     private var starts: [UUID] = []
     private var startedServices: [UUID] = []
+    private var launchConfigurations: [ServiceConfig] = []
     private var stops: [UUID] = []
+    private var stoppedServices: [UUID] = []
+    private let failingStopIDs: Set<UUID>
+
+    init(failingStopIDs: Set<UUID> = []) {
+        self.failingStopIDs = failingStopIDs
+    }
 
     func start(service: ServiceConfig, workspace: WorkspaceConfig, preferences _: PreferencesConfig) {
         starts.append(workspace.id)
         startedServices.append(service.id)
+        launchConfigurations.append(service)
         emit(.init(workspaceID: workspace.id, serviceID: service.id, state: .running(runID: UUID())))
     }
 
     func stop(serviceID: UUID) {
         stops.append(serviceID)
+        stoppedServices.append(serviceID)
+        let state: ServiceState = failingStopIDs.contains(serviceID) ? .failed(.unexpectedExit) : .stopped
+        emit(.init(workspaceID: workspaceContaining(serviceID: serviceID), serviceID: serviceID, state: state))
     }
 
     func stateUpdates() -> AsyncStream<ServiceRuntime> {
@@ -611,8 +1209,14 @@ private actor FakeSupervisor: ProcessSupervising {
 
     func startedWorkspaceIDs() -> [UUID] { starts }
     func startedServiceIDs() -> [UUID] { startedServices }
+    func startedConfigurations() -> [ServiceConfig] { launchConfigurations }
     func stoppedWorkspaceIDs() -> [UUID] { stops }
+    func stoppedServiceIDs() -> [UUID] { stoppedServices }
 
     private func removeStateContinuation(_ id: UUID) { stateContinuations[id] = nil }
     private func removeEventContinuation(_ id: UUID) { eventContinuations[id] = nil }
+
+    private func workspaceContaining(serviceID: UUID) -> UUID {
+        stateHistory.first { $0.serviceID == serviceID }?.workspaceID ?? UUID()
+    }
 }

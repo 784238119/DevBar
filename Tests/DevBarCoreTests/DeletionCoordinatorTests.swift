@@ -96,6 +96,37 @@ final class DeletionCoordinatorTests: XCTestCase {
         guard case .deleted = result else { return XCTFail("Expected deletion when logs are absent") }
     }
 
+    func testRemovedWorktreeLogTrashingMovesOnlyInstanceLogsWithoutSavingConfiguration() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let path = fixture.root.appendingPathComponent("removed-checkout").path
+        let instanceID = WorktreeTarget.instanceID(
+            workspaceID: fixture.workspaceID,
+            serviceID: fixture.serviceID,
+            path: path
+        )
+        let worktreeLogs = fixture.workspaceLogsURL
+            .appendingPathComponent(instanceID.uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: worktreeLogs, withIntermediateDirectories: true)
+        let recorder = OperationRecorder()
+        let coordinator = DeletionCoordinator(
+            paths: fixture.paths,
+            trasher: RecordingTrasher(recorder: recorder),
+            configurationStore: RecordingConfigurationStore(recorder: recorder)
+        )
+
+        let movedCount = try await coordinator.trashWorktreeLogs(
+            workspaceID: fixture.workspaceID,
+            serviceIDs: [fixture.serviceID],
+            path: path,
+            configuration: fixture.configuration
+        )
+
+        XCTAssertEqual(movedCount, 1)
+        let operations = await recorder.operations
+        XCTAssertEqual(operations, [.trash(worktreeLogs.standardizedFileURL)])
+    }
+
     func testTrashFailureDoesNotSaveConfiguration() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }

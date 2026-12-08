@@ -22,6 +22,7 @@ final class MCPToolHandler {
         let serviceID: Value = ["type": "string", "format": "uuid", "description": "DevBar service UUID"]
         let path: Value = ["type": "string", "description": "Exact worktree path returned by list_worktrees"]
         let cwd: Value = ["type": "string", "description": "Absolute current directory of the AI task on the Mac running DevBar. Pass it to select that checkout automatically."]
+        let port: Value = ["type": "integer", "minimum": 1, "maximum": 65535, "description": "One-time port written to the service's configured port environment variable. It is not saved."]
         let readOnly = Tool.Annotations(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false)
         let control = Tool.Annotations(readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false)
         return [
@@ -32,7 +33,7 @@ final class MCPToolHandler {
             Tool(name: "list_services", description: "List configured services and their current states, optionally within one workspace.", inputSchema: schema(properties: ["workspace_id": workspaceID, "worktree_path": path, "cwd": cwd]), annotations: readOnly),
             Tool(name: "get_service_status", description: "Get one service's current state, run ID, and last start time.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: readOnly),
             Tool(name: "get_service_logs", description: "Read up to 200 recent sanitized log records for one service. Logs may contain application secrets.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd, "limit": ["type": "integer", "minimum": 1, "maximum": 200]], required: ["workspace_id", "service_id"]), annotations: readOnly),
-            Tool(name: "start_service", description: "Start one configured service using DevBar's saved command.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: control),
+            Tool(name: "start_service", description: "Start one configured service using DevBar's saved command, optionally with a one-time port.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd, "port": port], required: ["workspace_id", "service_id"]), annotations: control),
             Tool(name: "stop_service", description: "Stop one configured service using DevBar's graceful process-group policy.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: control),
             Tool(name: "restart_service", description: "Wait for one service to stop, then start it again using the latest saved configuration.", inputSchema: schema(properties: ["workspace_id": workspaceID, "service_id": serviceID, "worktree_path": path, "cwd": cwd], required: ["workspace_id", "service_id"]), annotations: control)
         ]
@@ -134,9 +135,22 @@ final class MCPToolHandler {
             case "start_service":
                 let (workspace, service, path) = try await configuredTarget(from: params.arguments)
                 try requireStartReady()
+                let port = try optionalPort(params.arguments)
                 if let path {
-                    try await appState.startWorktree(workspaceID: workspace.id, path: path, serviceID: service.id)
-                } else if let error = await appState.start(serviceID: service.id, workspaceID: workspace.id) {
+                    try await appState.startWorktree(
+                        workspaceID: workspace.id,
+                        path: path,
+                        serviceID: service.id,
+                        port: port
+                    )
+                } else if let port, let error = await appState.start(
+                    serviceID: service.id,
+                    workspaceID: workspace.id,
+                    port: port
+                ) {
+                    throw error
+                } else if port == nil,
+                          let error = await appState.start(serviceID: service.id, workspaceID: workspace.id) {
                     throw error
                 }
                 return try await startResult(service, in: workspace, path: path)
@@ -223,6 +237,14 @@ final class MCPToolHandler {
         guard let value = arguments?[key] else { return nil }
         guard let text = value.stringValue, let id = UUID(uuidString: text) else { throw ToolError.invalidIdentifier }
         return id
+    }
+
+    private func optionalPort(_ arguments: [String: Value]?) throws -> Int? {
+        guard let value = arguments?["port"] else { return nil }
+        guard let port = value.intValue, (1...65535).contains(port) else {
+            throw ToolError.invalidPort
+        }
+        return port
     }
 
     private func requestedPath(_ arguments: [String: Value]?, in workspace: WorkspaceConfig) async throws -> String? {
@@ -377,6 +399,7 @@ private enum ToolError: Error, LocalizedError {
     case workspaceNotFound
     case serviceNotFound
     case invalidIdentifier
+    case invalidPort
     case invalidLimit
     case restartInProgress
     case stopFailed
@@ -391,6 +414,7 @@ private enum ToolError: Error, LocalizedError {
         case .workspaceNotFound: "Workspace not found. List workspaces to get a current ID."
         case .serviceNotFound: "Service not found in that workspace. List services to get a current ID."
         case .invalidIdentifier: "workspace_id and service_id must be valid UUID strings."
+        case .invalidPort: "port must be an integer from 1 through 65535."
         case .invalidLimit: "limit must be an integer from 1 through 200."
         case .restartInProgress: "A restart is already in progress for this service."
         case .stopFailed: "The service failed while stopping; it was not restarted."
