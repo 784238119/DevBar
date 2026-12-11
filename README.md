@@ -33,7 +33,9 @@ DevBar 只管理你明确配置的命令。它不会安装项目依赖，也不�
 
 ## 直接安装
 
-1. 下载 DMG，打开后将 `DevBar.app` 拖入“应用程序”。
+安装包仅支持搭载 Apple 芯片（Apple Silicon）的 Mac，要求 macOS 15 或更高版本。
+
+1. 从 [GitHub Releases](https://github.com/784238119/DevBar/releases/latest) 的 **Assets** 下载 `DevBar-*-macos-arm64.dmg`，打开后将 `DevBar.app` 拖入“应用程序”。
 2. 首次打开若被 macOS 拦截，在“系统设置 → 隐私与安全性”中确认打开。
 3. 添加工作区，填写项目根目录。
 4. 为工作区添加服务，例如：
