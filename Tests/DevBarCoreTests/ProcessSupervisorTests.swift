@@ -259,6 +259,280 @@ final class ProcessSupervisorTests: XCTestCase {
         )
     }
 
+    func testSetupCommandRunsBeforeServiceAndCompletionIsCached() async throws {
+        let fixture = try! Fixture()
+        defer { fixture.cleanup() }
+        let runner = FakeRunner()
+        let logs = FakeLogStore()
+        let setupState = InMemoryWorktreeSetupStateStore()
+        let supervisor = fixture.supervisor(runner: runner, logStore: logs, setupState: setupState)
+        let service = fixture.service(command: "echo serve")
+        let preparation = fixture.preparation()
+
+        await supervisor.start(
+            service: service,
+            workspace: fixture.workspace,
+            preferences: .default,
+            preparation: preparation
+        )
+        await eventually { await runner.launchCount == 1 }
+        let setupRequests = await runner.launchedRequests
+        let setupRequest = try XCTUnwrap(setupRequests.first)
+        XCTAssertEqual(setupRequest.command, "npm ci")
+        XCTAssertEqual(setupRequest.workingDirectory, fixture.root.path)
+        XCTAssertEqual(setupRequest.environment["SERVICE"], "yes")
+        await eventually {
+            await supervisor.state(for: fixture.serviceID) == .preparing(runID: setupRequest.runID)
+        }
+
+        let output = Data("installed\n".utf8)
+        await runner.emit(.stdout(runID: setupRequest.runID, data: output), for: setupRequest.runID)
+        await eventually { await logs.appended.count == 1 }
+        await runner.emit(.runner(.started(runID: setupRequest.runID, pid: 1, pgid: 1)), for: setupRequest.runID)
+        await runner.emit(.runner(.exited(runID: setupRequest.runID, code: 0, signal: nil)), for: setupRequest.runID)
+        await eventually { await runner.launchCount == 2 }
+
+        let serviceRequests = await runner.launchedRequests
+        let serviceRequest = try XCTUnwrap(serviceRequests.last)
+        XCTAssertEqual(serviceRequest.command, "echo serve")
+        XCTAssertNotEqual(serviceRequest.runID, setupRequest.runID)
+        await eventually {
+            await supervisor.state(for: fixture.serviceID) == .starting(runID: serviceRequest.runID)
+        }
+        let marked = await setupState.isPrepared(
+            scopeID: preparation.scopeID,
+            fingerprint: preparation.fingerprint
+        )
+        XCTAssertTrue(marked)
+
+        await runner.emit(.runner(.started(runID: serviceRequest.runID, pid: 2, pgid: 2)), for: serviceRequest.runID)
+        await eventually {
+            await supervisor.state(for: fixture.serviceID) == .running(runID: serviceRequest.runID)
+        }
+
+        await supervisor.stop(serviceID: fixture.serviceID)
+        await runner.emit(
+            .runner(.exited(runID: serviceRequest.runID, code: nil, signal: SIGINT)),
+            for: serviceRequest.runID
+        )
+        await eventually { await supervisor.state(for: fixture.serviceID) == .stopped }
+
+        await supervisor.start(
+            service: service,
+            workspace: fixture.workspace,
+            preferences: .default,
+            preparation: preparation
+        )
+        await eventually { await runner.launchCount == 3 }
+        let restartRequests = await runner.launchedRequests
+        let restartRequest = try XCTUnwrap(restartRequests.last)
+        XCTAssertEqual(restartRequest.command, "echo serve")
+        await eventually {
+            await supervisor.state(for: fixture.serviceID) == .starting(runID: restartRequest.runID)
+        }
+    }
+
+    func testSetupFailureBlocksServiceStartAndRetriesNextTime() async throws {
+        let fixture = try! Fixture()
+        defer { fixture.cleanup() }
+        let runner = FakeRunner()
+        let setupState = InMemoryWorktreeSetupStateStore()
+        let supervisor = fixture.supervisor(runner: runner, setupState: setupState)
+        let service = fixture.service(command: "echo serve")
+        let preparation = fixture.preparation()
+
+        await supervisor.start(
+            service: service,
+            workspace: fixture.workspace,
+            preferences: .default,
+            preparation: preparation
+        )
+        await eventually { await runner.launchCount == 1 }
+        let firstRequests = await runner.launchedRequests
+        let setupRun = try XCTUnwrap(firstRequests.first).runID
+        await runner.emit(.runner(.started(runID: setupRun, pid: 1, pgid: 1)), for: setupRun)
+        await runner.emit(.runner(.exited(runID: setupRun, code: 2, signal: nil)), for: setupRun)
+        await eventually {
+            await supervisor.state(for: fixture.serviceID)
+                == .failed(.setupFailed("Worktree 准备命令失败（退出码 2）。"))
+        }
+        let launchCountAfterFailure = await runner.launchCount
+        XCTAssertEqual(launchCountAfterFailure, 1)
+        let markedAfterFailure = await setupState.isPrepared(
+            scopeID: preparation.scopeID,
+            fingerprint: preparation.fingerprint
+        )
+        XCTAssertFalse(markedAfterFailure)
+
+        await supervisor.start(
+            service: service,
+            workspace: fixture.workspace,
+            preferences: .default,
+            preparation: preparation
+        )
+        await eventually { await runner.launchCount == 2 }
+        let retryRequests = await runner.launchedRequests
+        let retrySetup = try XCTUnwrap(retryRequests.last)
+        XCTAssertEqual(retrySetup.command, "npm ci")
+        await runner.emit(.runner(.started(runID: retrySetup.runID, pid: 1, pgid: 1)), for: retrySetup.runID)
+        await runner.emit(.runner(.exited(runID: retrySetup.runID, code: 0, signal: nil)), for: retrySetup.runID)
+        await eventually { await runner.launchCount == 3 }
+        let afterRetry = await runner.launchedRequests
+        XCTAssertEqual(afterRetry.last?.command, "echo serve")
+    }
+
+    func testStopDuringSetupCancelsWithoutStartingService() async throws {
+        let fixture = try! Fixture()
+        defer { fixture.cleanup() }
+        let runner = FakeRunner()
+        let logs = FakeLogStore()
+        let setupState = InMemoryWorktreeSetupStateStore()
+        let supervisor = fixture.supervisor(runner: runner, logStore: logs, setupState: setupState)
+        let preparation = fixture.preparation()
+
+        await supervisor.start(
+            service: fixture.service(),
+            workspace: fixture.workspace,
+            preferences: .default,
+            preparation: preparation
+        )
+        await eventually { await runner.launchCount == 1 }
+        let requests = await runner.launchedRequests
+        let setupRun = try XCTUnwrap(requests.first).runID
+        await runner.emit(.runner(.started(runID: setupRun, pid: 1, pgid: 1)), for: setupRun)
+        await runner.emit(.stdout(runID: setupRun, data: Data("preparing".utf8)), for: setupRun)
+        await eventually { await logs.appended.count == 1 }
+
+        await supervisor.stop(serviceID: fixture.serviceID)
+        let stopCalls = await runner.stopCalls
+        XCTAssertEqual(stopCalls, [setupRun])
+        await runner.emit(.runner(.exited(runID: setupRun, code: nil, signal: SIGINT)), for: setupRun)
+        await eventually { await supervisor.state(for: fixture.serviceID) == .stopped }
+        try? await Task.sleep(for: .milliseconds(40))
+        let launchCount = await runner.launchCount
+        XCTAssertEqual(launchCount, 1)
+        let marked = await setupState.isPrepared(
+            scopeID: preparation.scopeID,
+            fingerprint: preparation.fingerprint
+        )
+        XCTAssertFalse(marked)
+    }
+
+    func testSameDirectorySetupRunsOnceBeforeBothServicesStart() async throws {
+        let fixture = try! Fixture()
+        defer { fixture.cleanup() }
+        let runner = FakeRunner()
+        let setupState = InMemoryWorktreeSetupStateStore()
+        let supervisor = fixture.supervisor(runner: runner, setupState: setupState)
+        let preparation = fixture.preparation()
+        let serviceA = fixture.service(id: UUID(), command: "echo A")
+        let serviceB = fixture.service(id: UUID(), command: "echo B")
+
+        await supervisor.start(
+            service: serviceA,
+            workspace: fixture.workspace,
+            preferences: .default,
+            preparation: preparation
+        )
+        await supervisor.start(
+            service: serviceB,
+            workspace: fixture.workspace,
+            preferences: .default,
+            preparation: preparation
+        )
+        await eventually { await runner.launchCount == 1 }
+        let setupRequests = await runner.launchedRequests
+        let setupRun = try XCTUnwrap(setupRequests.first).runID
+        await runner.emit(.runner(.started(runID: setupRun, pid: 1, pgid: 1)), for: setupRun)
+        await runner.emit(.runner(.exited(runID: setupRun, code: 0, signal: nil)), for: setupRun)
+        await eventually { await runner.launchCount == 3 }
+
+        let launched = await runner.launchedRequests
+        XCTAssertEqual(launched.filter { $0.command == "npm ci" }.count, 1)
+        XCTAssertEqual(Set(launched.map(\.command)), ["npm ci", "echo A", "echo B"])
+        let serviceAState = await supervisor.state(for: serviceA.id)
+        let serviceBState = await supervisor.state(for: serviceB.id)
+        XCTAssertNotEqual(serviceAState, .stopped)
+        XCTAssertNotEqual(serviceBState, .stopped)
+    }
+
+    func testManualPrepareForcesSetupAndLeavesServiceStopped() async throws {
+        let fixture = try! Fixture()
+        defer { fixture.cleanup() }
+        let runner = FakeRunner()
+        let setupState = InMemoryWorktreeSetupStateStore()
+        let supervisor = fixture.supervisor(runner: runner, setupState: setupState)
+        let service = fixture.service()
+        let preparation = fixture.preparation()
+        await setupState.markPrepared(
+            scopeID: preparation.scopeID,
+            fingerprint: preparation.fingerprint,
+            workspaceID: fixture.workspaceID,
+            worktreePath: fixture.root.path
+        )
+
+        let workspace = fixture.workspace
+        let prepare = Task.detached {
+            try await supervisor.prepare(
+                service: service,
+                workspace: workspace,
+                preferences: .default,
+                preparation: preparation
+            )
+        }
+        await eventually { await runner.launchCount == 1 }
+        let requests = await runner.launchedRequests
+        let setupRun = try XCTUnwrap(requests.first).runID
+        XCTAssertEqual(requests.first?.command, "npm ci")
+        await runner.emit(.runner(.started(runID: setupRun, pid: 1, pgid: 1)), for: setupRun)
+        await runner.emit(.runner(.exited(runID: setupRun, code: 0, signal: nil)), for: setupRun)
+        try await prepare.value
+
+        let state = await supervisor.state(for: fixture.serviceID)
+        XCTAssertEqual(state, .stopped)
+        let launchCount = await runner.launchCount
+        XCTAssertEqual(launchCount, 1)
+    }
+
+    func testManualPrepareFailureReportsFailureAndThrows() async throws {
+        let fixture = try! Fixture()
+        defer { fixture.cleanup() }
+        let runner = FakeRunner()
+        let setupState = InMemoryWorktreeSetupStateStore()
+        let supervisor = fixture.supervisor(runner: runner, setupState: setupState)
+        let service = fixture.service()
+        let workspace = fixture.workspace
+        let preparation = fixture.preparation()
+
+        let prepare = Task.detached {
+            try await supervisor.prepare(
+                service: service,
+                workspace: workspace,
+                preferences: .default,
+                preparation: preparation
+            )
+        }
+        await eventually { await runner.launchCount == 1 }
+        let requests = await runner.launchedRequests
+        let setupRun = try XCTUnwrap(requests.first).runID
+        await runner.emit(.runner(.started(runID: setupRun, pid: 1, pgid: 1)), for: setupRun)
+        await runner.emit(.runner(.exited(runID: setupRun, code: 1, signal: nil)), for: setupRun)
+
+        do {
+            try await prepare.value
+            XCTFail("Expected manual preparation to fail")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("退出码 1"))
+        }
+        let state = await supervisor.state(for: fixture.serviceID)
+        XCTAssertEqual(state, .failed(.setupFailed("Worktree 准备命令失败（退出码 1）。")))
+        let marked = await setupState.isPrepared(
+            scopeID: preparation.scopeID,
+            fingerprint: preparation.fingerprint
+        )
+        XCTAssertFalse(marked)
+    }
+
     private func eventually(
         timeout: Duration = .seconds(1),
         condition: @escaping () async -> Bool
@@ -315,6 +589,7 @@ private final class Fixture {
     func supervisor(
         runner: FakeRunner,
         logStore: (any ServiceLogStoring)? = nil,
+        setupState: any WorktreeSetupStateStoring = InMemoryWorktreeSetupStateStore(),
         healthChecker: HealthChecker = HealthChecker(probe: TestReadyProbe()),
         noneRunningDelay: Duration = .milliseconds(10)
     ) -> ProcessSupervisor {
@@ -323,8 +598,18 @@ private final class Fixture {
             zshResolver: TestZshResolver(),
             environmentProviderFactory: TestEnvironmentProviderFactory(),
             logStore: logStore,
+            setupState: setupState,
             healthChecker: healthChecker,
             noneRunningDelay: noneRunningDelay
+        )
+    }
+
+    func preparation(command: String = "npm ci") -> WorktreePreparation {
+        WorktreePreparation(
+            workspaceID: workspaceID,
+            worktreePath: root.path,
+            workingDirectory: root.path,
+            command: command
         )
     }
 

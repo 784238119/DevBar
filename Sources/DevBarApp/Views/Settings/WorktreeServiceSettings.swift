@@ -250,6 +250,10 @@ struct WorktreeSettingsPane: View {
                             portStart = PortStartRequest(service: service, target: target)
                         }
                         .disabled(working)
+                        if workspace.worktreeRule(for: service.id, at: target.path)?.effectiveSetupCommand != nil {
+                            Button("重新准备") { prepare(target, serviceID: service.id) }
+                                .disabled(working)
+                        }
                     }
                     if target.isDefault || appState.knownWorktreeLogPaths[id] != nil || override != nil {
                         Button("查看日志") { openLogs(id) }
@@ -292,6 +296,10 @@ struct WorktreeSettingsPane: View {
     }
 
     private func directoryStatus(_ target: WorktreeTarget) -> (String, Color) {
+        if workspace.services.contains(where: {
+            if case .preparing = appState.serviceStates[instance($0, at: target)] ?? .stopped { return true }
+            return false
+        }) { return ("准备中", .orange) }
         if workspace.services.contains(where: { isActive($0, at: target) }) { return ("运行中", .green) }
         if !target.available { return ("不可用", .secondary) }
         if workspace.services.isEmpty { return ("无服务", .secondary) }
@@ -301,6 +309,7 @@ struct WorktreeSettingsPane: View {
     private func serviceStatus(_ service: ServiceConfig, at target: WorktreeTarget) -> (String, Color) {
         switch appState.serviceStates[instance(service, at: target)] ?? .stopped {
         case .running, .ready: ("运行中", .green)
+        case .preparing: ("准备中", .orange)
         case .starting: ("启动中", .orange)
         case .stopping: ("停止中", .orange)
         case .unready: ("等待就绪", .orange)
@@ -333,6 +342,21 @@ struct WorktreeSettingsPane: View {
                 if let startError { throw startError }
             } else if let error = await appState.startAll(workspaceID: workspace.id) {
                 throw error
+            }
+        }
+    }
+
+    private func prepare(_ target: WorktreeTarget, serviceID: UUID) {
+        message = nil
+        Task { @MainActor in
+            do {
+                try await appState.prepareWorktree(
+                    workspaceID: workspace.id,
+                    path: target.path,
+                    serviceID: serviceID
+                )
+            } catch {
+                message = error.localizedDescription
             }
         }
     }
@@ -423,6 +447,7 @@ private struct WorktreeServiceForm: View {
     @State private var saving = false
     @State private var portVariable: String
     @State private var automaticPort: Bool
+    @State private var setupCommand: String
 
     init(service: ServiceConfig, value: WorktreeServiceOverride?, canReset: Bool, compact: Bool,
          save: @escaping (UUID, WorktreeServiceOverride?) async throws -> Void) {
@@ -438,6 +463,7 @@ private struct WorktreeServiceForm: View {
         _command = State(initialValue: value?.command ?? "")
         _directory = State(initialValue: value?.relativeDirectory ?? "")
         _environment = State(initialValue: value?.environment.map { "\($0.key)=\($0.value)" }.joined(separator: "\n") ?? "")
+        _setupCommand = State(initialValue: value?.setupCommand ?? "")
         switch value?.healthCheck ?? service.healthCheck {
         case .none:
             _health = State(initialValue: .none)
@@ -476,6 +502,9 @@ private struct WorktreeServiceForm: View {
             if health == .tcp { TextField("健康检查端口", text: $healthPort) }
             DisclosureGroup("高级设置") {
                 TextField("覆盖启动命令（选填）", text: $command)
+                TextField("准备命令（选填，例如 npm ci）", text: $setupCommand)
+                Text("首次启动此 Worktree 时在服务工作目录执行；成功后不重复，更新锁文件后可点「重新准备」。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text("环境变量覆盖，每行填写 KEY=VALUE。").font(.caption).foregroundStyle(.secondary)
                 TextEditor(text: $environment).font(.system(.body, design: .monospaced)).frame(height: 70)
             }
@@ -553,10 +582,12 @@ private struct WorktreeServiceForm: View {
             guard !relative.hasPrefix("/"), !relative.split(separator: "/").contains("..") else {
                 throw WorktreeError.invalid("请填写 Worktree 内的相对工作目录。")
             }
+            let setup = setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
             try await save(service.id, .init(
                 ports: parsed, command: command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : command,
                 relativeDirectory: relative.isEmpty ? nil : relative, environment: entries, healthCheck: check,
-                portEnvironmentVariable: variable
+                portEnvironmentVariable: variable,
+                setupCommand: setup.isEmpty ? nil : setup
             ))
             notice = "配置已保存。"
         } catch {

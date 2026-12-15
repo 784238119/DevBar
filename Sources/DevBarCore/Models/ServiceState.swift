@@ -3,6 +3,7 @@ import Foundation
 /// The user-visible lifecycle of one configured service.
 public enum ServiceState: Equatable, Sendable {
     case stopped
+    case preparing(runID: UUID)
     case starting(runID: UUID)
     case running(runID: UUID)
     case ready(runID: UUID)
@@ -17,6 +18,7 @@ public enum ServiceFailure: Equatable, Sendable {
     case zshResolution(String)
     case environmentCapture(String)
     case logInitialization(String)
+    case setupFailed(String)
     case runnerLaunch(String)
     case runnerChannel(String)
     case unexpectedExit

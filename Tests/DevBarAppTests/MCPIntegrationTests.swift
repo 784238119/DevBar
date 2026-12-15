@@ -310,6 +310,145 @@ final class MCPIntegrationTests: XCTestCase {
         XCTAssertFalse(MCPRuntimeStateStore(defaults: defaults).wasRunning)
     }
 
+    func testWorktreeSetupCommandRunsOnceBeforeServiceThroughMCP() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("branch")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func git(_ arguments: String...) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = [
+                "-C", main.path,
+                "-c", "user.name=DevBar Test",
+                "-c", "user.email=fixture@example.invalid",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "commit.gpgSign=false"
+            ] + arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0, "\(arguments)")
+        }
+        try git("init", "--initial-branch=main")
+        try git("commit", "--allow-empty", "-m", "fixture")
+        try git("worktree", "add", "-b", "feature", branch.path)
+
+        let port = try unusedLoopbackPort()
+        let health = HealthCheckConfig.tcp(host: "127.0.0.1", port: port)
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("."),
+            command: "exec /usr/bin/python3 -m http.server \"$PORT\" --bind 127.0.0.1",
+            environment: [.init(key: "PORT", value: String(port))],
+            healthCheck: health,
+            listeningPorts: [port]
+        )
+        let mainPath = WorktreeTarget.canonical(main.path)
+        let branchPath = WorktreeTarget.canonical(branch.path)
+        var workspace = WorkspaceConfig(
+            name: "Worktree Setup Fixture",
+            rootDirectory: mainPath,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        workspace.worktreeRules = [
+            service.id.uuidString: WorktreeServiceOverride(
+                ports: [port],
+                command: nil,
+                relativeDirectory: nil,
+                environment: [],
+                healthCheck: health,
+                setupCommand: "printf x >> setup-count; echo setup-ok"
+            )
+        ]
+        var preferences = PreferencesConfig.default
+        preferences.logDirectory = root.appendingPathComponent("logs").path
+        preferences.sigintGraceSeconds = 1
+        preferences.sigtermGraceSeconds = 1
+        let paths = AppPaths(applicationSupport: root)
+        let logs = LogStore(paths: paths)
+        let setupState = InMemoryWorktreeSetupStateStore()
+        let supervisor = ProcessSupervisor(
+            runner: RunnerClient(),
+            zshResolver: FixtureZshResolver(),
+            environmentProviderFactory: FixtureEnvironmentFactory(),
+            logStore: logs,
+            setupState: setupState
+        )
+        let appState = AppState(
+            configurationStore: FixtureConfigStore(config: AppConfig(workspaces: [workspace], preferences: preferences)),
+            supervisor: supervisor,
+            shellEnvironment: FixtureShellEnvironment(),
+            shellEnvironmentRefresher: FixtureShellRefresher(),
+            logs: logs,
+            worktreeSetupState: setupState
+        )
+        let handler = MCPToolHandler(appState: appState, supervisor: supervisor, logStore: logs)
+        for _ in 0..<100 where !(appState.isConfigurationReady && appState.isShellEnvironmentReady) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let instanceID = AppState.instanceID(service.id, workspace: workspace, path: branchPath)
+        let arguments: [String: Value] = [
+            "workspace_id": .string(workspace.id.uuidString),
+            "service_id": .string(service.id.uuidString),
+            "worktree_path": .string(branchPath)
+        ]
+        func wait(for target: ServiceState) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while ContinuousClock.now < deadline {
+                let state = await supervisor.state(for: instanceID)
+                if state == target { return }
+                if case let .failed(failure) = state { throw WorktreeError.invalid("Service failed: \(failure)") }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            throw WorktreeError.invalid("Timed out waiting for \(target)")
+        }
+        func waitForReady() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while ContinuousClock.now < deadline {
+                let state = await supervisor.state(for: instanceID)
+                if case .ready = state { return }
+                if case let .failed(failure) = state { throw WorktreeError.invalid("Service failed: \(failure)") }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            throw WorktreeError.invalid("Timed out waiting for service readiness")
+        }
+        do {
+            let firstStart = await handler.call(.init(name: "start_service", arguments: arguments))
+            XCTAssertNotEqual(firstStart.isError, true, "\(firstStart.content)")
+            try await waitForReady()
+            let countURL = branch.appendingPathComponent("setup-count")
+            let mainCountURL = main.appendingPathComponent("setup-count")
+            XCTAssertEqual(try String(contentsOf: countURL, encoding: .utf8), "x")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: mainCountURL.path))
+
+            let firstStop = await handler.call(.init(name: "stop_service", arguments: arguments))
+            XCTAssertNotEqual(firstStop.isError, true, "\(firstStop.content)")
+            try await wait(for: .stopped)
+
+            let secondStart = await handler.call(.init(name: "start_service", arguments: arguments))
+            XCTAssertNotEqual(secondStart.isError, true, "\(secondStart.content)")
+            try await waitForReady()
+            XCTAssertEqual(try String(contentsOf: countURL, encoding: .utf8), "x")
+            let entries = await logs.readRecent(
+                workspaceID: workspace.id,
+                serviceID: instanceID,
+                limit: 200
+            )
+            XCTAssertEqual(entries.filter { $0.text.contains("setup-ok") }.count, 1)
+        } catch {
+            await appState.stopAll()
+            throw error
+        }
+        await appState.stopAll()
+        try await wait(for: .stopped)
+    }
+
     func testStartServiceAcceptsOneTimePortAndRejectsOutOfRangePort() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("DevBar-MCP-Port-\(UUID().uuidString)", isDirectory: true)

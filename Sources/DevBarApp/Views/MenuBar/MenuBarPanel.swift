@@ -33,7 +33,7 @@ struct MenuBarPanel: View {
 
         if states.contains(where: {
             switch $0 {
-            case .starting, .stopping: true
+            case .preparing, .starting, .stopping: true
             default: false
             }
         }) {
@@ -180,7 +180,7 @@ struct MenuBarPanel: View {
 
     private func isActive(_ state: ServiceState) -> Bool {
         switch state {
-        case .starting, .running, .ready, .unready, .stopping: true
+        case .preparing, .starting, .running, .ready, .unready, .stopping: true
         case .stopped, .failed: false
         }
     }

@@ -124,6 +124,70 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(service.effectivePortEnvironmentVariable, "PORT")
     }
 
+    func testWorktreeOverrideRoundTripsSetupCommandAndLegacyDecodingUsesNil() throws {
+        let legacyData = try JSONSerialization.data(withJSONObject: [
+            "ports": [3001],
+            "environment": [],
+            "healthCheck": ["kind": "none"]
+        ])
+        let legacy = try JSONDecoder().decode(WorktreeServiceOverride.self, from: legacyData)
+        XCTAssertNil(legacy.setupCommand)
+        XCTAssertNil(legacy.effectiveSetupCommand)
+
+        let configured = WorktreeServiceOverride(
+            ports: [3001],
+            command: nil,
+            relativeDirectory: "web",
+            environment: [],
+            healthCheck: .none,
+            setupCommand: "  npm ci  "
+        )
+        XCTAssertEqual(configured.effectiveSetupCommand, "npm ci")
+        let decoded = try JSONDecoder().decode(
+            WorktreeServiceOverride.self,
+            from: JSONEncoder().encode(configured)
+        )
+        XCTAssertEqual(decoded, configured)
+        XCTAssertEqual(decoded.setupCommand, "  npm ci  ")
+
+        var blank = configured
+        blank.setupCommand = "   "
+        XCTAssertNil(blank.effectiveSetupCommand)
+    }
+
+    func testWorktreePreparationFingerprintChangesWithDirectoryAndCommand() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let web = root.appendingPathComponent("web")
+        try FileManager.default.createDirectory(at: web, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let workspaceID = UUID()
+        let first = WorktreePreparation(
+            workspaceID: workspaceID,
+            worktreePath: root.path,
+            workingDirectory: web.path,
+            command: "npm ci"
+        )
+        let same = WorktreePreparation(
+            workspaceID: workspaceID,
+            worktreePath: root.path,
+            workingDirectory: web.path,
+            command: " npm ci "
+        )
+        let changedCommand = WorktreePreparation(
+            workspaceID: workspaceID,
+            worktreePath: root.path,
+            workingDirectory: web.path,
+            command: "npm install"
+        )
+
+        XCTAssertEqual(first, same)
+        XCTAssertEqual(first.scopeID, same.scopeID)
+        XCTAssertEqual(first.fingerprint, same.fingerprint)
+        XCTAssertNotEqual(first.fingerprint, changedCommand.fingerprint)
+        XCTAssertNotEqual(first.scopeID, changedCommand.scopeID)
+    }
+
     func testDecodingFutureSchemaIsRejected() throws {
         let data = try JSONSerialization.data(withJSONObject: [
             "schemaVersion": 2,

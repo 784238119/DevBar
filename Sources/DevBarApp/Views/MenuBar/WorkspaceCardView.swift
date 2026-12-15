@@ -13,6 +13,8 @@ struct WorkspaceCardView: View {
     let stopAll: () -> Void
     let restartService: ((UUID) -> Void)?
     let startWithPort: ((UUID) -> Void)?
+    let prepareService: ((UUID) -> Void)?
+    let preparableServiceIDs: Set<UUID>
     let allowsStart: Bool
     let disabledLogs: Set<UUID>
 
@@ -29,6 +31,8 @@ struct WorkspaceCardView: View {
         stopAll: @escaping () -> Void,
         restartService: ((UUID) -> Void)? = nil,
         startWithPort: ((UUID) -> Void)? = nil,
+        prepareService: ((UUID) -> Void)? = nil,
+        preparableServiceIDs: Set<UUID> = [],
         allowsStart: Bool = true,
         disabledLogs: Set<UUID> = []
     ) {
@@ -41,6 +45,8 @@ struct WorkspaceCardView: View {
         self.stopAll = stopAll
         self.restartService = restartService
         self.startWithPort = startWithPort
+        self.prepareService = prepareService
+        self.preparableServiceIDs = preparableServiceIDs
         self.allowsStart = allowsStart
         self.disabledLogs = disabledLogs
         _isExpanded = State(initialValue: initiallyExpanded)
@@ -49,7 +55,7 @@ struct WorkspaceCardView: View {
     private var activeCount: Int {
         workspace.services.filter { service in
             switch states[service.id] ?? .stopped {
-            case .starting, .running, .ready, .unready, .stopping: true
+            case .preparing, .starting, .running, .ready, .unready, .stopping: true
             case .stopped, .failed: false
             }
         }.count
@@ -140,6 +146,10 @@ struct WorkspaceCardView: View {
                                 Button("指定端口启动…") { startWithPort(service.id) }
                                     .disabled(!allowsStart || isActive(states[service.id] ?? .stopped))
                             }
+                            if let prepareService, preparableServiceIDs.contains(service.id) {
+                                Button("重新准备") { prepareService(service.id) }
+                                    .disabled(!allowsStart || isActive(states[service.id] ?? .stopped))
+                            }
                         }
                         if index < workspace.services.count - 1 {
                             Divider()
@@ -163,7 +173,7 @@ struct WorkspaceCardView: View {
 
     private func isActive(_ state: ServiceState) -> Bool {
         switch state {
-        case .starting, .running, .ready, .unready, .stopping: true
+        case .preparing, .starting, .running, .ready, .unready, .stopping: true
         case .stopped, .failed: false
         }
     }

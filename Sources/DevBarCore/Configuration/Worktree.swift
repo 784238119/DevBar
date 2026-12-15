@@ -9,15 +9,69 @@ public struct WorktreeServiceOverride: Codable, Equatable, Sendable {
     public var environment: [EnvironmentEntry]
     public var healthCheck: HealthCheckConfig
     public var portEnvironmentVariable: String?
+    public var setupCommand: String?
 
     public init(ports: [Int], command: String?, relativeDirectory: String?,
-                environment: [EnvironmentEntry], healthCheck: HealthCheckConfig, portEnvironmentVariable: String? = nil) {
+                environment: [EnvironmentEntry], healthCheck: HealthCheckConfig, portEnvironmentVariable: String? = nil,
+                setupCommand: String? = nil) {
         self.ports = ports
         self.command = command
         self.relativeDirectory = relativeDirectory
         self.environment = environment
         self.healthCheck = healthCheck
         self.portEnvironmentVariable = portEnvironmentVariable
+        self.setupCommand = setupCommand
+    }
+
+    public var effectiveSetupCommand: String? {
+        let value = setupCommand?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+}
+
+public struct WorktreePreparation: Equatable, Sendable {
+    public let workspaceID: UUID
+    public let worktreePath: String
+    public let command: String
+    public let fingerprint: String
+    public let scopeID: UUID
+
+    public init(workspaceID: UUID, worktreePath: String, workingDirectory: String, command: String) {
+        let normalizedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalWorktreePath = WorktreeTarget.canonical(worktreePath)
+        let canonicalDirectory = URL(fileURLWithPath: workingDirectory, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        self.workspaceID = workspaceID
+        self.worktreePath = canonicalWorktreePath
+        self.command = normalizedCommand
+        fingerprint = Self.digest(
+            "\(canonicalDirectory)\u{0}\(Self.directoryIdentity(canonicalDirectory))\u{0}\(normalizedCommand)"
+        )
+        scopeID = Self.stableUUID(
+            "\(workspaceID.uuidString)\u{0}\(canonicalWorktreePath)\u{0}\(canonicalDirectory)\u{0}\(normalizedCommand)"
+        )
+    }
+
+    private static func digest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    private static func stableUUID(_ value: String) -> UUID {
+        var bytes = Array(SHA256.hash(data: Data(value.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x80
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    private static func directoryIdentity(_ path: String) -> String {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return "missing" }
+        return "\(info.st_dev):\(info.st_ino)"
     }
 }
 
