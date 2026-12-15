@@ -14,7 +14,7 @@ struct ServiceRowView: View {
 
     private var isActive: Bool {
         switch state {
-        case .starting, .running, .ready, .unready, .stopping: true
+        case .preparing, .starting, .running, .ready, .unready, .stopping: true
         case .stopped, .failed: false
         }
     }
@@ -22,6 +22,7 @@ struct ServiceRowView: View {
     private var presentation: (label: String, color: Color) {
         switch state {
         case .stopped: ("已停止", .secondary)
+        case .preparing: ("准备中", .orange)
         case .starting: ("启动中", .orange)
         case .running: ("运行中", .green)
         case .ready: ("已就绪", .green)
@@ -34,6 +35,7 @@ struct ServiceRowView: View {
     private var stateAnimationKey: String {
         switch state {
         case .stopped: "stopped"
+        case .preparing: "preparing"
         case .starting: "starting"
         case .running: "running"
         case .ready: "ready"

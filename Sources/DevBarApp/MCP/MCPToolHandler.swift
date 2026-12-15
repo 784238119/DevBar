@@ -173,7 +173,7 @@ final class MCPToolHandler {
                 defer { restarting.remove(service.id) }
                 let state = await supervisor.state(for: service.id)
                 switch state {
-                case .starting, .running, .ready, .unready, .stopping:
+                case .preparing, .starting, .running, .ready, .unready, .stopping:
                     await appState.stop(serviceID: instanceID)
                     let waitSeconds = appState.config.preferences.sigintGraceSeconds
                         + appState.config.preferences.sigtermGraceSeconds + 10
@@ -302,6 +302,8 @@ final class MCPToolHandler {
         switch state {
         case .stopped:
             (stateName, runID, detail) = ("stopped", nil, nil)
+        case let .preparing(id):
+            (stateName, runID, detail) = ("starting", id, nil)
         case let .starting(id):
             (stateName, runID, detail) = ("starting", id, nil)
         case let .running(id):

@@ -16,7 +16,8 @@ struct AppDependencies {
         let paths = AppPaths()
         let configurationStore = ConfigurationStore(paths: paths)
         let logs = LogStore(paths: paths)
-        let supervisor = ProcessSupervisor(logStore: logs)
+        let setupState = WorktreeSetupStateStore(paths: paths)
+        let supervisor = ProcessSupervisor(logStore: logs, setupState: setupState)
         let shell = ShellEnvironmentProvider(zshPath: "/bin/zsh")
         let deletionCoordinator = DeletionCoordinator(
             paths: paths,
@@ -27,6 +28,7 @@ struct AppDependencies {
             supervisor: supervisor,
             shellEnvironment: shell,
             logs: logs,
+            worktreeSetupState: setupState,
             worktreeLogTrasher: deletionCoordinator
         )
         return AppDependencies(
@@ -45,6 +47,7 @@ struct AppDependencies {
         let paths = AppPaths(applicationSupport: applicationSupportRoot)
         let configurationStore = InMemoryConfigurationStore(configuration: configuration)
         let logs = LogStore(paths: paths)
+        let setupState = InMemoryWorktreeSetupStateStore()
         let supervisor = UITestProcessSupervisor()
         let shell = StaticShellEnvironment()
         let deletionCoordinator = DeletionCoordinator(
@@ -57,6 +60,7 @@ struct AppDependencies {
                 supervisor: supervisor,
                 shellEnvironment: shell,
                 logs: logs,
+                worktreeSetupState: setupState,
                 worktreeLogTrasher: deletionCoordinator
             ),
             paths: paths,
@@ -138,7 +142,7 @@ struct AppDependencies {
 
     private static func isActive(_ state: ServiceState) -> Bool {
         switch state {
-        case .starting, .running, .ready, .unready, .stopping: true
+        case .preparing, .starting, .running, .ready, .unready, .stopping: true
         case .stopped, .failed: false
         }
     }
@@ -221,10 +225,22 @@ private actor UITestProcessSupervisor: ProcessSupervising {
         }
     }
 
-    func start(service: ServiceConfig, workspace: WorkspaceConfig, preferences _: PreferencesConfig) {
+    func start(
+        service: ServiceConfig,
+        workspace: WorkspaceConfig,
+        preferences _: PreferencesConfig,
+        preparation _: WorktreePreparation?
+    ) {
         runningWorkspaces[service.id] = workspace.id
         emit(.init(workspaceID: workspace.id, serviceID: service.id, state: .running(runID: UUID())))
     }
+
+    func prepare(
+        service: ServiceConfig,
+        workspace: WorkspaceConfig,
+        preferences _: PreferencesConfig,
+        preparation _: WorktreePreparation
+    ) async throws {}
 
     func stop(serviceID: UUID) {
         guard let workspaceID = runningWorkspaces.removeValue(forKey: serviceID) else { return }

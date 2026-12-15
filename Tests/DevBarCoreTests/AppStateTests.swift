@@ -491,11 +491,13 @@ final class AppStateTests: XCTestCase {
         let logs = FakeLogs(warnings: [])
         let supervisor = FakeSupervisor()
         let trasher = FakeWorktreeLogTrasher()
+        let setupState = FakeWorktreeSetupState()
         let appState = AppState(
             configurationStore: store,
             supervisor: supervisor,
             shellEnvironment: FakeShellEnvironment(result: .success([:])),
             logs: logs,
+            worktreeSetupState: setupState,
             worktreeLogTrasher: trasher,
             startsImmediately: false
         )
@@ -530,6 +532,164 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(trashCalls, [
             .init(workspaceID: workspace.id, serviceIDs: [service.id], path: branchPath)
         ])
+        let clearedPreparations = await setupState.clearedCalls()
+        XCTAssertEqual(clearedPreparations, [
+            .init(workspaceID: workspace.id, worktreePath: branchPath)
+        ])
+    }
+
+    func testWorktreeStartPassesSetupPreparationAndDefaultStartDoesNot() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("branch")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git(["init", "--initial-branch=main"], at: main)
+        try git(["commit", "--allow-empty", "-m", "fixture"], at: main)
+        try git(["worktree", "add", "-b", "feature", branch.path], at: main)
+        let mainWeb = main.appendingPathComponent("web")
+        let branchWeb = branch.appendingPathComponent("web")
+        try FileManager.default.createDirectory(at: mainWeb, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: branchWeb, withIntermediateDirectories: true)
+
+        let port = try XCTUnwrap((52_100..<53_100).first(where: { WorktreeTarget.portIsFree($0) }))
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("web"),
+            command: "echo web",
+            healthCheck: .tcp(host: "127.0.0.1", port: port),
+            listeningPorts: [port]
+        )
+        let branchPath = WorktreeTarget.canonical(branch.path)
+        var workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: main.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        workspace.worktreeRules = [
+            service.id.uuidString: WorktreeServiceOverride(
+                ports: [port],
+                command: nil,
+                relativeDirectory: nil,
+                environment: [],
+                healthCheck: service.healthCheck,
+                setupCommand: "npm ci"
+            )
+        ]
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        try await appState.startWorktree(
+            workspaceID: workspace.id,
+            path: branchPath,
+            serviceID: service.id
+        )
+        let preparations = await supervisor.startedPreparations()
+        let preparation = try XCTUnwrap(preparations.first ?? nil)
+        let expected = WorktreePreparation(
+            workspaceID: workspace.id,
+            worktreePath: branchPath,
+            workingDirectory: branchWeb.path,
+            command: "npm ci"
+        )
+        XCTAssertEqual(preparation, expected)
+        let launches = await supervisor.startedConfigurations()
+        XCTAssertEqual(launches.first?.workingDirectory, .relative("web"))
+
+        let instanceID = AppState.instanceID(service.id, workspace: workspace, path: branchPath)
+        await appState.stop(serviceID: instanceID)
+        try await waitUntil { appState.serviceStates[instanceID] == .stopped }
+        let startError = await appState.start(serviceID: service.id, workspaceID: workspace.id)
+        XCTAssertNil(startError)
+        let allPreparations = await supervisor.startedPreparations()
+        XCTAssertEqual(allPreparations.count, 2)
+        XCTAssertNil(allPreparations.last ?? nil)
+    }
+
+    func testManualPrepareWorktreeUsesResolvedDirectoryAndCommand() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let main = root.appendingPathComponent("main")
+        let branch = root.appendingPathComponent("branch")
+        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git(["init", "--initial-branch=main"], at: main)
+        try git(["commit", "--allow-empty", "-m", "fixture"], at: main)
+        try git(["worktree", "add", "-b", "feature", branch.path], at: main)
+        let branchWeb = branch.appendingPathComponent("web")
+        try FileManager.default.createDirectory(at: branchWeb, withIntermediateDirectories: true)
+
+        let service = ServiceConfig(
+            name: "Web",
+            workingDirectory: .relative("web"),
+            command: "echo web",
+            listeningPorts: []
+        )
+        let branchPath = WorktreeTarget.canonical(branch.path)
+        var workspace = WorkspaceConfig(
+            name: "Workspace",
+            rootDirectory: main.path,
+            iconSymbol: "terminal.fill",
+            tintHex: "#FF7A59",
+            environment: [],
+            services: [service]
+        )
+        workspace.worktreeRules = [
+            service.id.uuidString: WorktreeServiceOverride(
+                ports: [],
+                command: nil,
+                relativeDirectory: nil,
+                environment: [],
+                healthCheck: .none,
+                setupCommand: "npm ci"
+            )
+        ]
+        let supervisor = FakeSupervisor()
+        let appState = makeAppState(
+            configuration: .init(result: .success(config(workspaces: [workspace]))),
+            supervisor: supervisor
+        )
+        appState.start()
+        try await waitUntil { appState.isConfigurationReady && appState.isShellEnvironmentReady }
+
+        try await appState.prepareWorktree(
+            workspaceID: workspace.id,
+            path: branchPath,
+            serviceID: service.id
+        )
+        let calls = await supervisor.preparationInvocations()
+        let call = try XCTUnwrap(calls.first)
+        let instanceID = AppState.instanceID(service.id, workspace: workspace, path: branchPath)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(call.workspaceID, workspace.id)
+        XCTAssertEqual(call.service.id, instanceID)
+        XCTAssertEqual(call.service.workingDirectory, .relative("web"))
+        XCTAssertEqual(call.workingDirectory, branchWeb.path)
+        XCTAssertEqual(call.preparation, WorktreePreparation(
+            workspaceID: workspace.id,
+            worktreePath: branchPath,
+            workingDirectory: branchWeb.path,
+            command: "npm ci"
+        ))
+        XCTAssertEqual(appState.worktreeInstancePaths[instanceID], branchPath)
+
+        do {
+            try await appState.prepareWorktree(
+                workspaceID: workspace.id,
+                path: WorktreeTarget.canonical(main.path),
+                serviceID: service.id
+            )
+            XCTFail("Expected main workspace preparation to be rejected")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("仅 Worktree"))
+        }
     }
 
     func testRemovedWorktreeStopFailureKeepsConfigurationAndLogs() async throws {
@@ -1142,6 +1302,25 @@ private actor FakeWorktreeLogTrasher: WorktreeLogTrashing {
     func calls() -> [Call] { recordedCalls }
 }
 
+private actor FakeWorktreeSetupState: WorktreeSetupStateStoring {
+    struct ClearCall: Equatable, Sendable {
+        let workspaceID: UUID
+        let worktreePath: String
+    }
+
+    private var calls: [ClearCall] = []
+
+    func isPrepared(scopeID _: UUID, fingerprint _: String) -> Bool { false }
+
+    func markPrepared(scopeID _: UUID, fingerprint _: String, workspaceID _: UUID, worktreePath _: String) {}
+
+    func clear(workspaceID: UUID, worktreePath: String) {
+        calls.append(.init(workspaceID: workspaceID, worktreePath: worktreePath))
+    }
+
+    func clearedCalls() -> [ClearCall] { calls }
+}
+
 private actor FakeSupervisor: ProcessSupervising {
     private var stateContinuations: [UUID: AsyncStream<ServiceRuntime>.Continuation] = [:]
     private var eventContinuations: [UUID: AsyncStream<SupervisedServiceRuntimeEvent>.Continuation] = [:]
@@ -1149,19 +1328,57 @@ private actor FakeSupervisor: ProcessSupervising {
     private var starts: [UUID] = []
     private var startedServices: [UUID] = []
     private var launchConfigurations: [ServiceConfig] = []
+    private var launchPreparations: [WorktreePreparation?] = []
+    private var preparationCalls: [PreparationCall] = []
     private var stops: [UUID] = []
     private var stoppedServices: [UUID] = []
     private let failingStopIDs: Set<UUID>
+
+    struct PreparationCall: Equatable, Sendable {
+        let workspaceID: UUID
+        let service: ServiceConfig
+        let workingDirectory: String
+        let preparation: WorktreePreparation
+    }
 
     init(failingStopIDs: Set<UUID> = []) {
         self.failingStopIDs = failingStopIDs
     }
 
-    func start(service: ServiceConfig, workspace: WorkspaceConfig, preferences _: PreferencesConfig) {
+    func start(
+        service: ServiceConfig,
+        workspace: WorkspaceConfig,
+        preferences _: PreferencesConfig,
+        preparation: WorktreePreparation?
+    ) {
         starts.append(workspace.id)
         startedServices.append(service.id)
         launchConfigurations.append(service)
+        launchPreparations.append(preparation)
         emit(.init(workspaceID: workspace.id, serviceID: service.id, state: .running(runID: UUID())))
+    }
+
+    func prepare(
+        service: ServiceConfig,
+        workspace: WorkspaceConfig,
+        preferences _: PreferencesConfig,
+        preparation: WorktreePreparation
+    ) async throws {
+        let workingDirectory: String
+        switch service.workingDirectory {
+        case let .relative(path):
+            workingDirectory = URL(fileURLWithPath: workspace.rootDirectory)
+                .appendingPathComponent(path)
+                .standardizedFileURL.path
+        case let .absolute(path):
+            workingDirectory = path
+        }
+        preparationCalls.append(.init(
+            workspaceID: workspace.id,
+            service: service,
+            workingDirectory: workingDirectory,
+            preparation: preparation
+        ))
     }
 
     func stop(serviceID: UUID) {
@@ -1210,8 +1427,10 @@ private actor FakeSupervisor: ProcessSupervising {
     func startedWorkspaceIDs() -> [UUID] { starts }
     func startedServiceIDs() -> [UUID] { startedServices }
     func startedConfigurations() -> [ServiceConfig] { launchConfigurations }
+    func startedPreparations() -> [WorktreePreparation?] { launchPreparations }
     func stoppedWorkspaceIDs() -> [UUID] { stops }
     func stoppedServiceIDs() -> [UUID] { stoppedServices }
+    func preparationInvocations() -> [PreparationCall] { preparationCalls }
 
     private func removeStateContinuation(_ id: UUID) { stateContinuations[id] = nil }
     private func removeEventContinuation(_ id: UUID) { eventContinuations[id] = nil }

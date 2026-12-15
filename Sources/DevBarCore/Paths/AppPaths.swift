@@ -32,6 +32,10 @@ public struct AppPaths: Sendable {
         applicationSupport.appending(path: "config.json.bak", directoryHint: .notDirectory)
     }
 
+    public var worktreeSetupStateURL: URL {
+        applicationSupport.appending(path: "worktree-setup-state.json", directoryHint: .notDirectory)
+    }
+
     public var logsRootURL: URL {
         defaultLogsRoot
     }

@@ -133,9 +133,21 @@ struct WorktreeWorkspaceView: View {
             startWithPort: target?.available == true ? { serviceID in
                 portStartService = workspace.services.first { id($0, path) == serviceID }
             } : nil,
+            prepareService: path != nil && target?.available == true ? { instanceID in
+                prepare(instanceID)
+            } : nil,
+            preparableServiceIDs: preparableServiceIDs,
             allowsStart: path == nil || target?.available == true,
             disabledLogs: disabledLogs
         )
+    }
+
+    private var preparableServiceIDs: Set<UUID> {
+        guard let path else { return [] }
+        return Set(workspace.services.compactMap { service in
+            workspace.worktreeRule(for: service.id, at: path)?.effectiveSetupCommand == nil
+                ? nil : id(service, path)
+        })
     }
 
     private var disabledLogs: Set<UUID> {
@@ -170,7 +182,7 @@ struct WorktreeWorkspaceView: View {
 
     private func isActive(_ instanceID: UUID) -> Bool {
         switch appState.serviceStates[instanceID] ?? .stopped {
-        case .starting, .running, .ready, .unready, .stopping: true
+        case .preparing, .starting, .running, .ready, .unready, .stopping: true
         case .stopped, .failed: false
         }
     }
@@ -226,6 +238,23 @@ struct WorktreeWorkspaceView: View {
             do {
                 error = nil
                 try await appState.restartWorktree(workspaceID: workspace.id, path: path, serviceID: service.id)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func prepare(_ instanceID: UUID) {
+        guard let path,
+              let service = workspace.services.first(where: { id($0, path) == instanceID }) else { return }
+        Task { @MainActor in
+            do {
+                error = nil
+                try await appState.prepareWorktree(
+                    workspaceID: workspace.id,
+                    path: path,
+                    serviceID: service.id
+                )
             } catch {
                 self.error = error.localizedDescription
             }
